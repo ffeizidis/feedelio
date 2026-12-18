@@ -40,6 +40,7 @@ from reader._storage import Storage
 from reader.discover import from_http_response
 
 from . import backfill as archives
+from . import vimeo
 from .content import (
     UnresolvedHost,
     bounded,
@@ -119,11 +120,16 @@ AUDIO_LINK = " OR ".join(
 )
 # Chrome's Reading List lives in one hidden feed, shown only in its own view.
 READING_LIST = "chrome"
-# Saved YouTube playlists: one feed each, inside a folder of their own that is
-# kept apart from the subscriptions like the reading list.
+# Saved YouTube and Vimeo playlists: one feed each, inside a folder of their
+# own that is kept apart from the subscriptions like the reading list. (The
+# folder's id predates Vimeo; the feed id's prefix says which site it is.)
 YOUTUBE = "youtube"
 PLAYLIST = "yt-"
+VIMEO = "vm-"
+PLAYLISTS = (PLAYLIST, VIMEO)
+VIMEO_EVERY_MINUTES = 30
 VIDEO_ID = regex.compile(r"[\w-]{11}")
+VIMEO_GUID = "vimeo:video:"
 PLAYLIST_ID = regex.compile(r"[\w-]{2,64}")
 RECHECK_PER_HOUR = 50
 # Top-level folders can hold videos or podcasts instead of articles: each kind
@@ -895,6 +901,7 @@ class Core:
             folders=folders,
             counts=counts,
             settings=self.settings(),
+            vimeo=self.vimeo_status(),
             jobs=self.rows("SELECT * FROM jobs ORDER BY created DESC LIMIT 30"),
             backfills=backfills,
             downloads=self.rows("SELECT * FROM jobs WHERE kind='download' ORDER BY created DESC"),
@@ -1232,7 +1239,7 @@ class Core:
         newest, oldest = ("DESC", "ASC") if sort != "oldest" else ("ASC", "DESC")
         if view == "history":
             order = "he.opened_at DESC"
-        elif view == "youtube" or (feed_id or "").startswith(PLAYLIST):
+        elif view == "youtube" or (feed_id or "").startswith(PLAYLISTS):
             # A playlist lists what was saved last first, not what was uploaded
             # last; one sync's arrivals keep YouTube's own order.
             order = f"""coalesce(json_extract(a.meta,'$.saved'),a.added) {newest},
@@ -1269,7 +1276,11 @@ class Core:
         a["url"] = a["url"] or a["feed_url"]
         a.pop("feed_url")
         a["reading_minutes"] = max(1, math.ceil(a["words"] / 230))
-        a["embed"] = embed_url(a["url"], self.settings()["invidious"]) if is_youtube(a["url"]) else None
+        a["embed"] = embed_url(a["url"], self.settings()["invidious"])
+        if a["guid"].startswith(VIMEO_GUID):
+            a["video_password"] = self._stored("video_passwords", {}).get(
+                a["guid"].removeprefix(VIMEO_GUID), ""
+            )
         a["downloads"] = self.rows(
             "SELECT id,status,error,json_extract(payload,'$.url') url FROM jobs WHERE kind='download' AND json_extract(payload,'$.article_id')=? ORDER BY created DESC",
             (id,),
@@ -1653,7 +1664,7 @@ class Core:
                 if not a["extracted"]:
                     a["body"] = body
                     a["text"] = text
-                a = self.apply_rules(a, [] if feed_id.startswith(PLAYLIST) else None)
+                a = self.apply_rules(a, [] if feed_id.startswith(PLAYLISTS) else None)
             if a != previous:
                 self._write_article(
                     a,
@@ -1707,7 +1718,7 @@ class Core:
             if match:
                 a["duplicate"] = 1
                 a["duplicate_of"] = match
-        a = self.apply_rules(a, [] if feed_id.startswith(PLAYLIST) else None)
+        a = self.apply_rules(a, [] if feed_id.startswith(PLAYLISTS) else None)
         self.db.execute(
             "INSERT INTO articles (" + ",".join(a) + ") VALUES (" + ",".join("?" for _ in a) + ")",
             [json.dumps(v) if k in JSON_FIELDS else v for k, v in a.items()],
@@ -2332,6 +2343,11 @@ class Core:
     def _setting(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, json.dumps(value)))
 
+    def _stored(self, key, default=None):
+        """A value kept in the settings table that the app's settings do not show."""
+        row = self.rows("SELECT value FROM settings WHERE key=?", (key,))
+        return json.loads(row[0]["value"]) if row else default
+
     def _pace_host(self, job, until):
         hosts = self._archive_hosts()
         hosts[archives.host(job["result"], job.get("feed_url"))] = until
@@ -2531,6 +2547,12 @@ class Core:
                     (YOUTUBE, now(days=-7), RECHECK_PER_HOUR),
                 ):
                     self._enqueue("video", {"video_id": v["video_id"]})
+        # A connected Vimeo account is read every half hour.
+        status = self._stored("vimeo", {})
+        if self._stored("vimeo_token") and status.get("queued", "") < now(minutes=-VIMEO_EVERY_MINUTES):
+            with self.db:
+                self._setting("vimeo", dict(status, queued=now()))
+                self._enqueue("vimeo", {})
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             # Seed existing subscriptions too, once, after a successful refresh.
@@ -2558,6 +2580,8 @@ class Core:
                 result = self.reapply_rules(job_id=job["id"])
             elif job["kind"] == "video":
                 result = self.preserve_video(**p)
+            elif job["kind"] == "vimeo":
+                result = self.vimeo_sync()
             elif job["kind"] == "maintain":
                 result = self.maintain()
             else:
@@ -2972,68 +2996,96 @@ class Core:
         YouTube takes down, keeps everything stored about it and is only marked.
         """
         stamp = now()
-        with self.db:
-            self.db.execute("INSERT OR IGNORE INTO folders(id,name) VALUES (?,?)", (YOUTUBE, "YouTube"))
         synced = new = 0
         for p in playlists:
             if not PLAYLIST_ID.fullmatch(str(p.get("id") or "")):
                 continue
-            feed_id = PLAYLIST + p["id"]
-            title = str(p.get("title") or "").strip() or p["id"]
+            videos = [
+                dict(
+                    v,
+                    guid="yt:video:" + v["id"],
+                    url="https://www.youtube.com/watch?v=" + v["id"],
+                    author=str(v.get("channel") or ""),
+                    meta={"video_id": v["id"]},
+                )
+                for v in p.get("videos") or []
+                if VIDEO_ID.fullmatch(str(v.get("id") or ""))
+            ]
+
+            def preserve(meta, v):  # Runs inside the video's write transaction.
+                if "checked" not in meta and not v.get("unavailable"):
+                    self._enqueue("video", {"video_id": v["id"]})
+
+            added = self._keep_playlist(
+                PLAYLIST + p["id"], "youtube:playlist:" + p["id"], p, videos, stamp, preserve
+            )
+            if added is not None:
+                synced += 1
+                new += added
+        return {"playlists": synced, "new": new}
+
+    def _keep_playlist(self, feed_id, source, playlist, videos, stamp, kept=None):
+        """Keep one synced playlist as a feed in the playlists folder, a video an article.
+
+        Returns how many videos were new, or None for a playlist removed here.
+        kept(meta, video) may add to a video's meta, inside the transaction that writes it.
+        """
+        title = str(playlist.get("title") or "").strip() or playlist["id"]
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("INSERT OR IGNORE INTO folders(id,name) VALUES (?,?)", (YOUTUBE, "Playlists"))
+            self.db.execute(
+                "INSERT OR IGNORE INTO feeds(id,url,title,folder_id,created) VALUES(?,?,?,?,?)",
+                (feed_id, source, title, YOUTUBE, stamp),
+            )
+            if self.one("SELECT deleted FROM feeds WHERE id=?", (feed_id,))["deleted"]:
+                return None  # Removed here, so a later sync leaves it out.
+            self.db.execute("UPDATE feeds SET title=?,checked=? WHERE id=?", (title, stamp, feed_id))
+        new = 0
+        listed = set()
+        for position, v in enumerate(videos):
+            guid = v["guid"]
+            listed.add(guid)
+            stored = self.rows("SELECT id,meta FROM articles WHERE feed_id=? AND guid=?", (feed_id, guid))
+            if not stored:
+                if v.get("unavailable"):
+                    continue  # Gone before it was ever seen: there is nothing to keep.
+                id, added = self.ingest_new(
+                    feed_id,
+                    guid,
+                    str(v.get("title") or ""),
+                    v["url"],
+                    body=str(v.get("body") or ""),
+                    author=v["author"],
+                    published=v.get("published"),
+                    duration=v.get("duration") or 0,
+                )
+                if not id:
+                    continue  # Deleted here for good.
+                new += added
+            # Read and written in one transaction, so a delete in between is kept.
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
-                self.db.execute(
-                    "INSERT OR IGNORE INTO feeds(id,url,title,folder_id,created) VALUES(?,?,?,?,?)",
-                    (feed_id, "youtube:playlist:" + p["id"], title, YOUTUBE, stamp),
+                stored = self.rows(
+                    "SELECT id,meta FROM articles WHERE feed_id=? AND guid=? AND deleted=0", (feed_id, guid)
                 )
-                if self.one("SELECT deleted FROM feeds WHERE id=?", (feed_id,))["deleted"]:
-                    continue  # Removed here, so a later sync leaves it out.
-                self.db.execute("UPDATE feeds SET title=?,checked=? WHERE id=?", (title, stamp, feed_id))
-            synced += 1
-            listed = set()
-            for position, v in enumerate(p.get("videos") or []):
-                if not VIDEO_ID.fullmatch(str(v.get("id") or "")):
-                    continue
-                guid = "yt:video:" + v["id"]
-                listed.add(guid)
-                stored = self.rows("SELECT id,meta FROM articles WHERE feed_id=? AND guid=?", (feed_id, guid))
                 if not stored:
-                    if v.get("unavailable"):
-                        continue  # Gone before it was ever seen: there is nothing to keep.
-                    id, added = self.ingest_new(
-                        feed_id,
-                        guid,
-                        str(v.get("title") or ""),
-                        "https://www.youtube.com/watch?v=" + v["id"],
-                        author=str(v.get("channel") or ""),
-                    )
-                    if not id:
-                        continue  # Deleted here for good.
-                    new += added
-                with self.db:
-                    self.db.execute("BEGIN IMMEDIATE")
-                    stored = self.rows(
-                        "SELECT id,meta FROM articles WHERE feed_id=? AND guid=? AND deleted=0",
-                        (feed_id, guid),
-                    )
-                    if not stored:
-                        continue
-                    a = stored[0]
-                    meta = dict(a["meta"], video_id=v["id"], position=position)
-                    meta.setdefault("saved", stamp)
-                    if "checked" not in meta and not v.get("unavailable"):
-                        self._enqueue("video", {"video_id": v["id"]})
-                    meta.pop("left_playlist", None)
-                    if v.get("unavailable"):
-                        meta.setdefault("unavailable", stamp)
-                    else:
-                        meta.pop("unavailable", None)
-                    if meta != a["meta"]:
-                        self.db.execute("UPDATE articles SET meta=? WHERE id=?", (json.dumps(meta), a["id"]))
-            # The whole playlist was sent, so a video missing from it has left it.
-            # (One the extension could read only part of says nothing about that.)
-            if p.get("partial"):
-                continue
+                    continue
+                a = stored[0]
+                meta = dict(a["meta"], **v["meta"], position=position)
+                meta.setdefault("saved", stamp)
+                if kept:
+                    kept(meta, v)
+                meta.pop("left_playlist", None)
+                if v.get("unavailable"):
+                    meta.setdefault("unavailable", stamp)
+                else:
+                    meta.pop("unavailable", None)
+                if meta != a["meta"]:
+                    self.db.execute("UPDATE articles SET meta=? WHERE id=?", (json.dumps(meta), a["id"]))
+        # The whole playlist was sent, so a video missing from it has left it.
+        # (One that could be read only in part says nothing about that.)
+        if not playlist.get("partial"):
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 for a in self.rows(
@@ -3042,7 +3094,86 @@ class Core:
                     if a["guid"] not in listed and "left_playlist" not in a["meta"]:
                         meta = dict(a["meta"], left_playlist=stamp)
                         self.db.execute("UPDATE articles SET meta=? WHERE id=?", (json.dumps(meta), a["id"]))
+        return new
+
+    def vimeo_status(self):
+        status = self._stored("vimeo", {})
+        return {
+            "connected": bool(self._stored("vimeo_token")),
+            **{k: status.get(k) or "" for k in ("account", "synced", "error")},
+        }
+
+    def vimeo_connect(self, token):
+        """Connect a Vimeo account by its personal access token, checked before it is kept."""
+        token = str(token or "").strip()
+        if not token:
+            raise ValueError("Paste a Vimeo personal access token.")
+        name = vimeo.account(lambda path: vimeo.request(token, path))
+        with self.db:
+            self._setting("vimeo_token", token)
+            self._setting("vimeo", {"account": name, "queued": now()})
+            self._enqueue("vimeo", {})
+        return self.vimeo_status()
+
+    def vimeo_disconnect(self):
+        """Forget the token. The playlists and their videos stay until removed."""
+        with self.db:
+            self.db.execute("DELETE FROM settings WHERE key IN ('vimeo_token','vimeo')")
+        return self.vimeo_status()
+
+    def vimeo_refresh(self):
+        if not self._stored("vimeo_token"):
+            raise ValueError("Connect a Vimeo account first.")
+        with self.db:
+            return self._enqueue("vimeo", {})
+
+    def vimeo_sync(self):
+        """Read the connected account's Watch Later and showcases, as youtube_sync keeps YouTube's."""
+        token = self._stored("vimeo_token")
+        if not token:
+            return {"playlists": 0, "new": 0}
+        stamp = now()
+        try:
+            playlists = vimeo.collect(lambda path: vimeo.request(token, path))
+        except Exception as error:
+            with self.db:
+                self._setting("vimeo", dict(self._stored("vimeo", {}), error=str(error)))
+            raise
+        synced = new = 0
+        for p in playlists:
+            videos = [
+                dict(
+                    v,
+                    guid=VIMEO_GUID + v["id"],
+                    meta={"vimeo_id": v["id"], "picture": v["picture"], "password_protected": v["password"]},
+                )
+                for v in p["videos"]
+            ]
+            added = self._keep_playlist(VIMEO + p["id"], "vimeo:" + p["id"], p, videos, stamp)
+            if added is not None:
+                synced += 1
+                new += added
+        failed = [p for p in playlists if p.get("error")]
+        error = f"Could not read all of {failed[0]['title']}: {failed[0]['error']}" if failed else ""
+        with self.db:
+            self._setting("vimeo", dict(self._stored("vimeo", {}), synced=stamp, error=error))
         return {"playlists": synced, "new": new}
+
+    def video_password(self, article_id, password):
+        """Keep the password a Vimeo video asks for, for every playlist it is in."""
+        guid = self.one("SELECT guid FROM articles WHERE id=?", (article_id,))["guid"]
+        if not guid.startswith(VIMEO_GUID):
+            raise ValueError("Only Vimeo videos take a password.")
+        password = str(password or "").strip()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            passwords = self._stored("video_passwords", {})
+            if password:
+                passwords[guid.removeprefix(VIMEO_GUID)] = password
+            else:
+                passwords.pop(guid.removeprefix(VIMEO_GUID), None)
+            self._setting("video_passwords", passwords)
+        return {"ok": True}
 
     def thumbnail_path(self, video_id):
         if not VIDEO_ID.fullmatch(video_id or ""):
@@ -3225,6 +3356,10 @@ class Core:
             "restore",
             "chrome_sync",
             "youtube_sync",
+            "vimeo_connect",
+            "vimeo_disconnect",
+            "vimeo_refresh",
+            "video_password",
             "delete_download",
         }
         if action not in actions:

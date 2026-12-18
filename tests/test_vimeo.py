@@ -1,0 +1,179 @@
+"""Vimeo: Watch Later and showcases kept beside the YouTube playlists, with saved video passwords."""
+
+import pytest
+
+from feedelio.core import PLAYLIST, VIMEO, YOUTUBE, content, now, vimeo
+
+
+def item(n, **extra):
+    return {
+        "uri": f"/videos/{n}",
+        "name": f"Clip {n}",
+        "description": "About it",
+        "link": f"https://vimeo.com/{n}",
+        "duration": 90,
+        "release_time": "2026-01-02T03:04:05+00:00",
+        "user": {"name": "A maker"},
+        "pictures": {
+            "sizes": [
+                {"width": 295, "link": "https://i.vimeocdn.com/s"},
+                {"width": 640, "link": "https://i.vimeocdn.com/m"},
+            ]
+        },
+        "privacy": {"view": "anybody"},
+        **extra,
+    }
+
+
+def page(items, next=None):
+    return {"data": items, "paging": {"next": next}}
+
+
+def api(routes):
+    """A stand-in for Vimeo's API: each path (without its query) maps to its pages in order."""
+    calls = []
+
+    def get(token, path):
+        calls.append(path)
+        key = path.split("?")[0]
+        pages = routes[key]
+        if isinstance(pages, Exception):
+            raise pages
+        number = int(dict(p.split("=") for p in path.split("?")[1].split("&")).get("page", 1))
+        return pages[number - 1]
+
+    get.calls = calls
+    return get
+
+
+ROUTES = {
+    "/me": [{"name": "Me"}],
+    "/me/watchlater": [page([item(1), item(2)], next="/me/watchlater?page=2"), page([item(3)])],
+    "/me/albums": [page([{"uri": "/users/9/albums/77", "name": "Talks"}])],
+    "/me/albums/77/videos": [page([item(4, privacy={"view": "password"})])],
+}
+
+
+def saved(core, feed_id):
+    return core.rows(
+        "SELECT guid,title,author,url,duration,meta FROM articles WHERE feed_id=? ORDER BY json_extract(meta,'$.position')",
+        (feed_id,),
+    )
+
+
+def test_collect_reads_watch_later_and_every_showcase_page_by_page():
+    get = api(ROUTES)
+    playlists = vimeo.collect(lambda path: get("token", path))
+    assert [(p["id"], p["title"], len(p["videos"])) for p in playlists] == [
+        ("watchlater", "Watch later", 3),
+        ("album-77", "Talks", 1),
+    ]
+    first = playlists[0]["videos"][0]
+    assert first == {
+        "id": "1",
+        "title": "Clip 1",
+        "url": "https://vimeo.com/1",
+        "author": "A maker",
+        "body": "About it",
+        "duration": 90,
+        "published": "2026-01-02T03:04:05+00:00",
+        "picture": "https://i.vimeocdn.com/m",
+        "password": False,
+    }
+    assert playlists[1]["videos"][0]["password"] is True
+    assert any(c.startswith("/me/watchlater?page=2") for c in get.calls)
+
+
+def test_a_showcase_that_fails_is_sent_as_partial():
+    get = api(dict(ROUTES, **{"/me/albums/77/videos": ValueError("boom")}))
+    playlists = vimeo.collect(lambda path: get("token", path))
+    assert playlists[1]["partial"] and playlists[1]["error"] == "boom"
+
+
+def test_vimeo_playlists_sit_beside_youtube_ones(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", api(ROUTES))
+    core.vimeo_connect("secret-token")
+    core.youtube_sync([{"id": "WL", "title": "Watch later", "videos": [{"id": "video000001", "title": "Y"}]}])
+    result = core.vimeo_sync()
+    assert result == {"playlists": 2, "new": 4}
+    ids = {p["id"]: p["folder_id"] for p in core.overview()["playlists"]}
+    assert ids == {PLAYLIST + "WL": YOUTUBE, VIMEO + "watchlater": YOUTUBE, VIMEO + "album-77": YOUTUBE}
+    clips = saved(core, VIMEO + "watchlater")
+    assert [c["guid"] for c in clips] == ["vimeo:video:1", "vimeo:video:2", "vimeo:video:3"]
+    assert clips[0]["author"] == "A maker" and clips[0]["duration"] == 90
+    assert clips[0]["meta"]["vimeo_id"] == "1" and clips[0]["meta"]["picture"] == "https://i.vimeocdn.com/m"
+    assert saved(core, VIMEO + "album-77")[0]["meta"]["password_protected"] is True
+    # Vimeo playlists show in the playlists view, with the YouTube ones.
+    assert core.articles(view="youtube")["all"] == 5
+
+
+def test_the_token_never_reaches_the_app_and_the_status_does(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", api(ROUTES))
+    core.vimeo_connect("secret-token")
+    overview = core.overview()
+    assert "secret-token" not in str(overview)
+    assert overview["vimeo"]["connected"] and overview["vimeo"]["account"] == "Me"
+    core.vimeo_disconnect()
+    assert core.overview()["vimeo"]["connected"] is False
+
+
+def test_a_refused_token_is_not_kept(core, monkeypatch):
+    def refuse(token, path):
+        raise ValueError("Vimeo refused the access token.")
+
+    monkeypatch.setattr(vimeo, "request", refuse)
+    with pytest.raises(ValueError):
+        core.vimeo_connect("bad")
+    assert core.overview()["vimeo"]["connected"] is False
+
+
+def test_a_failed_sync_is_reported(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", api(ROUTES))
+    core.vimeo_connect("secret-token")
+    monkeypatch.setattr(vimeo, "request", api(dict(ROUTES, **{"/me/watchlater": ValueError("down")})))
+    with pytest.raises(ValueError):
+        core.vimeo_sync()
+    assert core.overview()["vimeo"]["error"] == "down"
+
+
+def test_a_video_password_is_kept_per_video_and_shown_in_the_reader(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", api(ROUTES))
+    core.vimeo_connect("secret-token")
+    core.vimeo_sync()
+    id = core.rows("SELECT id FROM articles WHERE guid='vimeo:video:4'")[0]["id"]
+    core.execute("video_password", {"article_id": id, "password": "  open sesame "})
+    assert core.article(id)["video_password"] == "open sesame"
+    # The list does not carry it, and a resync keeps it.
+    assert "open sesame" not in str(core.articles(view="youtube"))
+    core.vimeo_sync()
+    assert core.article(id)["video_password"] == "open sesame"
+    core.execute("video_password", {"article_id": id, "password": ""})
+    assert core.article(id)["video_password"] == ""
+
+
+def test_a_password_is_only_for_vimeo_videos(core):
+    core.youtube_sync([{"id": "WL", "title": "Watch later", "videos": [{"id": "video000001", "title": "Y"}]}])
+    id = core.rows("SELECT id FROM articles")[0]["id"]
+    with pytest.raises(ValueError):
+        core.execute("video_password", {"article_id": id, "password": "x"})
+
+
+def test_vimeo_links_play_in_vimeos_player():
+    assert content.embed_url("https://vimeo.com/123") == "https://player.vimeo.com/video/123"
+    assert content.embed_url("https://vimeo.com/123/abc9f") == "https://player.vimeo.com/video/123?h=abc9f"
+    assert content.embed_url("https://vimeo.com/channels/x/123") is None
+
+
+def test_a_connected_account_is_synced_every_half_hour(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", api(ROUTES))
+    core.vimeo_connect("secret-token")  # Queues the first read.
+    with core.db:
+        core.db.execute("DELETE FROM jobs")
+    core.schedule()
+    assert core.rows("SELECT count(*) n FROM jobs WHERE kind='vimeo'")[0]["n"] == 0
+    with core.db:
+        core.db.execute("DELETE FROM jobs")
+        core._setting("vimeo", {"queued": now(minutes=-31)})
+    core.schedule()
+    core.schedule()
+    assert core.rows("SELECT count(*) n FROM jobs WHERE kind='vimeo'")[0]["n"] == 1

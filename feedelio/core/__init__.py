@@ -1795,8 +1795,11 @@ class Core:
         # the backlog, e.g. a thousand pages from a Reading List import.
         asked = kind == "extract" and bool(payload.pop("asked", False))
         encoded = json.dumps(payload, sort_keys=True)
+        # A Vimeo sync reads the accounts when it starts: one asked for while it
+        # runs (another account connected, Sync now) must run after it.
+        statuses = "('queued')" if kind == "vimeo" else "('queued','running')"
         pending = self.rows(
-            "SELECT id FROM jobs WHERE kind=? AND payload=? AND status IN ('queued','running')",
+            f"SELECT id FROM jobs WHERE kind=? AND payload=? AND status IN {statuses}",
             (kind, encoded),
         )
         if pending:
@@ -3118,29 +3121,21 @@ class Core:
     # Watch Later is vm-<user id>-watchlater. Showcase ids are Vimeo-wide.
 
     def _vimeo_accounts(self):
-        """The connected accounts; the first version's single token is moved over once."""
-        accounts = self._stored("vimeo_accounts")
-        if accounts is None:
-            token, old = self._stored("vimeo_token"), self._stored("vimeo", {})
-            accounts = (
-                [
-                    {
-                        "id": "",
-                        "name": old.get("account") or "",
-                        "token": token,
-                        "synced": old.get("synced") or "",
-                    }
-                ]
-                if token
-                else []
-            )
+        """The connected accounts. A token stored the first version's way (vimeo_token,
+        also in older backups) joins the list once, under the write lock."""
+        if self._stored("vimeo_token") is not None:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
+                token, old = self._stored("vimeo_token"), self._stored("vimeo", {})
+                accounts = self._stored("vimeo_accounts", [])
+                if token and all(a["token"] != token for a in accounts):
+                    name, synced = old.get("account") or "", old.get("synced") or ""
+                    accounts.append({"id": "", "name": name, "token": token, "synced": synced})
+                    if self._stored("vimeo_primary") is None:
+                        self._setting("vimeo_primary", "")  # Its id is learnt at its next read.
                 self._setting("vimeo_accounts", accounts)
-                if token:
-                    self._setting("vimeo_primary", "")  # Its id is learnt at its next read.
                 self.db.execute("DELETE FROM settings WHERE key='vimeo_token'")
-        return accounts
+        return self._stored("vimeo_accounts", [])
 
     def _vimeo_update(self, token, **fields):
         """Change one account, found by its token, without losing one connected meanwhile."""
@@ -3174,8 +3169,12 @@ class Core:
             if not account["id"]:  # Learn which account a moved-over token is, so it is not added twice.
                 try:
                     known = vimeo.account(lambda path, t=account["token"]: vimeo.request(t, path))
-                except (httpx.HTTPError, ValueError):
-                    continue
+                except (httpx.HTTPError, ValueError) as error:
+                    raise ValueError(
+                        f"Vimeo did not accept the token of {account['name'] or 'your first Vimeo account'} ({error}),"
+                        " so it cannot tell whether this is the same account. Disconnect it first; the account"
+                        " connected next then keeps its Watch Later."
+                    ) from None
                 self._vimeo_update(account["token"], id=known[0], name=known[1])
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -3197,6 +3196,10 @@ class Core:
             self.db.execute("BEGIN IMMEDIATE")
             accounts = self._stored("vimeo_accounts", [])
             self._setting("vimeo_accounts", [a for a in accounts if a["id"] != str(id or "")])
+            if not id and self._stored("vimeo_primary") == "":
+                # The first version's account, never identified: whichever account is
+                # connected next takes over its Watch Later (usually its new token).
+                self.db.execute("DELETE FROM settings WHERE key='vimeo_primary'")
         return self.vimeo_status()
 
     def vimeo_refresh(self):
@@ -3255,6 +3258,8 @@ class Core:
             partial = [p for p in playlists if p.get("error")]
             error = f"Could not read all of {partial[0]['title']}: {partial[0]['error']}" if partial else ""
             self._vimeo_update(token, synced=stamp, error=error)
+            if error:
+                failed.append(f"{account['name']}: {error}")
         if failed:
             raise ValueError("; ".join(failed))
         return {"playlists": synced, "new": new}

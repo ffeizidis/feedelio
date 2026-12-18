@@ -304,3 +304,52 @@ def test_a_moved_over_account_connected_again_is_not_added_twice(core, monkeypat
     assert [(a["id"], a["token"]) for a in core._stored("vimeo_accounts")] == [("1", "new")]
     core.vimeo_sync()
     assert {p["id"] for p in core.overview()["playlists"]} == {VIMEO + "watchlater", VIMEO + "album-77"}
+
+
+def test_an_older_backups_token_is_taken_up_after_the_app_was_opened(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", accounts({"old": ROUTES}))
+    assert core.overview()["vimeo"]["connected"] is False
+    with core.db:
+        core._setting("vimeo_token", "old")  # As a previous version's backup restores it.
+    assert core.overview()["vimeo"]["connected"] is True
+    core.vimeo_sync()
+    assert len(saved(core, VIMEO + "watchlater")) == 3
+
+
+def test_a_first_account_whose_token_stopped_working_is_replaced_explicitly(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", accounts({"new": ROUTES}))  # "old" is now refused.
+    with core.db:
+        core._setting("vimeo_token", "old")
+    with pytest.raises(ValueError, match="Disconnect it first"):
+        core.vimeo_connect("new")
+    core.vimeo_disconnect("")
+    core.vimeo_connect("new")
+    core.vimeo_sync()
+    assert [a["id"] for a in core._stored("vimeo_accounts")] == ["1"]
+    assert {p["id"] for p in core.overview()["playlists"]} == {VIMEO + "watchlater", VIMEO + "album-77"}
+
+
+def test_an_account_connected_during_a_sync_is_read_after_it(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", accounts({"one": ROUTES, "two": SECOND}))
+    core.vimeo_connect("one")
+    with core.db:
+        core.db.execute("UPDATE jobs SET status='running' WHERE kind='vimeo'")
+    core.vimeo_connect("two")
+    statuses = sorted(j["status"] for j in core.rows("SELECT status FROM jobs WHERE kind='vimeo'"))
+    assert statuses == ["queued", "running"]
+
+
+def test_a_showcase_read_in_part_keeps_its_videos_and_fails_the_job(core, monkeypatch):
+    def failing_second_page(token, path):
+        if path.startswith("/me/albums/77/videos?page=2"):
+            raise ValueError("boom")
+        routes = dict(
+            ROUTES, **{"/me/albums/77/videos": [page([item(4)], next="/me/albums/77/videos?page=2")]}
+        )
+        return api(routes)(token, path)
+
+    monkeypatch.setattr(vimeo, "request", failing_second_page)
+    core.vimeo_connect("one")
+    with pytest.raises(ValueError, match="Could not read all of Talks"):
+        core.vimeo_sync()
+    assert len(saved(core, VIMEO + "album-77")) == 1 and len(saved(core, VIMEO + "watchlater")) == 3

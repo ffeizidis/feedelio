@@ -2559,7 +2559,7 @@ class Core:
                     self._enqueue("video", {"video_id": v["video_id"]})
         # A connected Vimeo account is read every half hour.
         status = self._stored("vimeo", {})
-        if self._stored("vimeo_token") and status.get("queued", "") < now(minutes=-VIMEO_EVERY_MINUTES):
+        if self._vimeo_accounts() and status.get("queued", "") < now(minutes=-VIMEO_EVERY_MINUTES):
             with self.db:
                 self._setting("vimeo", dict(status, queued=now()))
                 self._enqueue("vimeo", {})
@@ -3112,67 +3112,151 @@ class Core:
                         self.db.execute("UPDATE articles SET meta=? WHERE id=?", (json.dumps(meta), a["id"]))
         return new
 
+    # Vimeo accounts are kept as a list in settings (vimeo_accounts), tokens
+    # included, and never sent to the app. The first account ever connected
+    # (vimeo_primary) owns the plain vm-watchlater feed; each other account's
+    # Watch Later is vm-<user id>-watchlater. Showcase ids are Vimeo-wide.
+
+    def _vimeo_accounts(self):
+        """The connected accounts; the first version's single token is moved over once."""
+        accounts = self._stored("vimeo_accounts")
+        if accounts is None:
+            token, old = self._stored("vimeo_token"), self._stored("vimeo", {})
+            accounts = (
+                [
+                    {
+                        "id": "",
+                        "name": old.get("account") or "",
+                        "token": token,
+                        "synced": old.get("synced") or "",
+                    }
+                ]
+                if token
+                else []
+            )
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._setting("vimeo_accounts", accounts)
+                if token:
+                    self._setting("vimeo_primary", "")  # Its id is learnt at its next read.
+                self.db.execute("DELETE FROM settings WHERE key='vimeo_token'")
+        return accounts
+
+    def _vimeo_update(self, token, **fields):
+        """Change one account, found by its token, without losing one connected meanwhile."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            accounts = self._stored("vimeo_accounts", [])
+            for a in accounts:
+                if a["token"] == token:
+                    if "id" in fields and not a["id"] and self._stored("vimeo_primary") == "":
+                        self._setting("vimeo_primary", fields["id"])
+                    a.update(fields)
+            self._setting("vimeo_accounts", accounts)
+
     def vimeo_status(self):
-        status = self._stored("vimeo", {})
+        accounts = self._vimeo_accounts()
         return {
-            "connected": bool(self._stored("vimeo_token")),
-            **{k: status.get(k) or "" for k in ("account", "synced", "error")},
+            "connected": bool(accounts),
+            "accounts": [{k: a.get(k) or "" for k in ("id", "name", "synced", "error")} for a in accounts],
         }
 
     def vimeo_connect(self, token):
-        """Connect a Vimeo account by its personal access token, checked before it is kept."""
+        """Connect a Vimeo account by its personal access token, checked before it is kept.
+
+        Connecting an account that is already connected replaces its token.
+        """
         token = str(token or "").strip()
         if not token:
             raise ValueError("Paste a Vimeo personal access token.")
-        name = vimeo.account(lambda path: vimeo.request(token, path))
+        id, name = vimeo.account(lambda path: vimeo.request(token, path))
+        for account in self._vimeo_accounts():
+            if not account["id"]:  # Learn which account a moved-over token is, so it is not added twice.
+                try:
+                    known = vimeo.account(lambda path, t=account["token"]: vimeo.request(t, path))
+                except (httpx.HTTPError, ValueError):
+                    continue
+                self._vimeo_update(account["token"], id=known[0], name=known[1])
         with self.db:
-            self._setting("vimeo_token", token)
-            self._setting("vimeo", {"account": name, "queued": now()})
+            self.db.execute("BEGIN IMMEDIATE")
+            accounts = [
+                a for a in self._stored("vimeo_accounts", []) if a["id"] != id and a["token"] != token
+            ]
+            accounts.append({"id": id, "name": name, "token": token, "synced": "", "error": ""})
+            self._setting("vimeo_accounts", accounts)
+            if self._stored("vimeo_primary") is None:
+                self._setting("vimeo_primary", id)
+            self._setting("vimeo", {"queued": now()})
             self._enqueue("vimeo", {})
         return self.vimeo_status()
 
-    def vimeo_disconnect(self):
-        """Forget the token. The playlists and their videos stay until removed."""
+    def vimeo_disconnect(self, id=""):
+        """Forget one account's token. Its playlists and their videos stay until removed."""
+        self._vimeo_accounts()
         with self.db:
-            self.db.execute("DELETE FROM settings WHERE key IN ('vimeo_token','vimeo')")
+            self.db.execute("BEGIN IMMEDIATE")
+            accounts = self._stored("vimeo_accounts", [])
+            self._setting("vimeo_accounts", [a for a in accounts if a["id"] != str(id or "")])
         return self.vimeo_status()
 
     def vimeo_refresh(self):
-        if not self._stored("vimeo_token"):
+        if not self._vimeo_accounts():
             raise ValueError("Connect a Vimeo account first.")
         with self.db:
             return self._enqueue("vimeo", {})
 
     def vimeo_sync(self):
-        """Read the connected account's Watch Later and showcases, as youtube_sync keeps YouTube's."""
-        token = self._stored("vimeo_token")
-        if not token:
-            return {"playlists": 0, "new": 0}
+        """Read every connected account's Watch Later and showcases, as youtube_sync keeps YouTube's.
+
+        One account failing does not stop the others; the job fails afterwards
+        so it can be retried, and each account shows its own error.
+        """
+        accounts = self._vimeo_accounts()
         stamp = now()
-        try:
-            playlists = vimeo.collect(lambda path: vimeo.request(token, path))
-        except Exception as error:
-            with self.db:
-                self._setting("vimeo", dict(self._stored("vimeo", {}), error=str(error)))
-            raise
         synced = new = 0
-        for p in playlists:
-            videos = [
-                dict(
-                    v,
-                    guid=VIMEO_GUID + v["id"],
-                    meta={"vimeo_id": v["id"], "picture": v["picture"], "password_protected": v["password"]},
-                )
-                for v in p["videos"]
-            ]
-            added = self._keep_playlist(VIMEO + p["id"], "vimeo:" + p["id"], p, videos, stamp)
-            if added is not None:
-                synced += 1
-                new += added
-        failed = [p for p in playlists if p.get("error")]
-        error = f"Could not read all of {failed[0]['title']}: {failed[0]['error']}" if failed else ""
-        with self.db:
-            self._setting("vimeo", dict(self._stored("vimeo", {}), synced=stamp, error=error))
+        failed = []
+        for account in accounts:
+            token = account["token"]
+
+            def get(path, token=token):
+                return vimeo.request(token, path)
+
+            try:
+                if not account["id"]:  # Moved over from the first version.
+                    account["id"], account["name"] = vimeo.account(get)
+                    self._vimeo_update(token, id=account["id"], name=account["name"])
+                playlists = vimeo.collect(get)
+            except Exception as error:
+                self._vimeo_update(token, error=str(error))
+                failed.append(f"{account['name'] or 'Vimeo'}: {error}")
+                continue
+            prefix = "" if account["id"] == self._stored("vimeo_primary") else account["id"] + "-"
+            for p in playlists:
+                own = p["id"] == "watchlater"
+                if own and len(accounts) > 1:
+                    p = dict(p, title=f"{p['title']} · {account['name']}")
+                videos = [
+                    dict(
+                        v,
+                        guid=VIMEO_GUID + v["id"],
+                        meta={
+                            "vimeo_id": v["id"],
+                            "picture": v["picture"],
+                            "password_protected": v["password"],
+                        },
+                    )
+                    for v in p["videos"]
+                ]
+                feed = VIMEO + (prefix if own else "") + p["id"]
+                added = self._keep_playlist(feed, "vimeo:" + feed.removeprefix(VIMEO), p, videos, stamp)
+                if added is not None:
+                    synced += 1
+                    new += added
+            partial = [p for p in playlists if p.get("error")]
+            error = f"Could not read all of {partial[0]['title']}: {partial[0]['error']}" if partial else ""
+            self._vimeo_update(token, synced=stamp, error=error)
+        if failed:
+            raise ValueError("; ".join(failed))
         return {"playlists": synced, "new": new}
 
     def video_password(self, article_id, password):

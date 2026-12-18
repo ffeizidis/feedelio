@@ -1073,7 +1073,7 @@ def test_vimeo_playlists_sit_under_their_own_heading_and_keep_a_video_password(c
         "privacy": {"view": "password"},
     }
     routes = {
-        "/me": {"name": "Me"},
+        "/me": {"uri": "/users/1", "name": "Me"},
         "/me/watchlater": {"data": [clip], "paging": {}},
         "/me/albums": {"data": [], "paging": {}},
     }
@@ -1110,6 +1110,13 @@ def test_vimeo_playlists_sit_under_their_own_heading_and_keep_a_video_password(c
         # It is still there after a reload.
         page.reload()
         expect(page.locator(".video-password code")).to_have_text("•••••••")
+        # Another account is added from the same card, each listed with its own controls.
+        routes["/me"] = {"uri": "/users/2", "name": "Other"}
+        page.goto(web_server + "/library/data")
+        page.get_by_label("Another account’s personal access token").fill("token-two")
+        page.get_by_role("button", name="Add Vimeo account").click()
+        expect(page.locator(".vimeo-accounts strong")).to_have_text(["Me", "Other"])
+        expect(page.locator(".vimeo-accounts").get_by_role("button", name="Disconnect")).to_have_count(2)
         browser.close()
 
 

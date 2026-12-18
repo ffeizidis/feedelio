@@ -177,3 +177,40 @@ def test_a_connected_account_is_synced_every_half_hour(core, monkeypatch):
     core.schedule()
     core.schedule()
     assert core.rows("SELECT count(*) n FROM jobs WHERE kind='vimeo'")[0]["n"] == 1
+
+
+def test_a_showcase_that_fails_part_way_keeps_the_pages_before(core, monkeypatch):
+    def failing_second_page(token, path):
+        if path.startswith("/me/albums/77/videos?page=2"):
+            raise ValueError("boom")
+        return api(
+            dict(ROUTES, **{"/me/albums/77/videos": [page([item(4)], next="/me/albums/77/videos?page=2")]})
+        )(token, path)
+
+    playlists = vimeo.collect(lambda path: failing_second_page("token", path))
+    assert playlists[1]["partial"] and [v["id"] for v in playlists[1]["videos"]] == ["4"]
+
+
+def test_a_video_that_goes_unlisted_plays_from_its_new_address(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", api(ROUTES))
+    core.vimeo_connect("secret-token")
+    core.vimeo_sync()
+    moved = [
+        page([item(1, link="https://vimeo.com/1/abc123"), item(2)], next="/me/watchlater?page=2"),
+        page([item(3)]),
+    ]
+    monkeypatch.setattr(vimeo, "request", api(dict(ROUTES, **{"/me/watchlater": moved})))
+    core.vimeo_sync()
+    id = core.rows(
+        "SELECT id FROM articles WHERE feed_id=? AND guid='vimeo:video:1'", (VIMEO + "watchlater",)
+    )[0]["id"]
+    assert core.article(id)["embed"] == "https://player.vimeo.com/video/1?h=abc123"
+
+
+def test_a_failed_vimeo_sync_can_be_retried_from_the_job_log(core):
+    assert core.execute("enqueue", {"kind": "vimeo"})["id"]
+
+
+def test_vimeo_articles_are_not_probed_as_youtube_videos():
+    assert content.video_id("https://vimeo.com/123") is None
+    assert content.video_id("https://www.youtube.com/watch?v=video000001") == "video000001"

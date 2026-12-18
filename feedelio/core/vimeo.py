@@ -89,7 +89,10 @@ def collect(get):
     for p in playlists:
         playlist = {"id": p["id"], "title": p["title"], "videos": []}
         try:
-            playlist["videos"] = [v for v in map(video, listing(get, p["path"])) if v]
+            # Kept as read, so a page that fails keeps the pages before it.
+            for item in listing(get, p["path"]):
+                if kept := video(item):
+                    playlist["videos"].append(kept)
         except (httpx.HTTPError, ValueError) as error:
             if p["id"] == "watchlater":
                 raise  # Nothing can be read: say so rather than sync half an account.

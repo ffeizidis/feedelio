@@ -1733,7 +1733,17 @@ class Core:
         )
 
     def enqueue(self, kind, payload=None):
-        if kind not in ("refresh", "extract", "download", "backfill", "purge", "rules", "video", "maintain"):
+        if kind not in (
+            "refresh",
+            "extract",
+            "download",
+            "backfill",
+            "purge",
+            "rules",
+            "video",
+            "maintain",
+            "vimeo",
+        ):
             raise ValueError("Unknown job type.")
         payload = payload or {}
         with self.db:
@@ -3067,11 +3077,17 @@ class Core:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 stored = self.rows(
-                    "SELECT id,meta FROM articles WHERE feed_id=? AND guid=? AND deleted=0", (feed_id, guid)
+                    "SELECT id,url,meta FROM articles WHERE feed_id=? AND guid=? AND deleted=0",
+                    (feed_id, guid),
                 )
                 if not stored:
                     continue
                 a = stored[0]
+                # A video's address can change (Vimeo adds a hash when it goes
+                # unlisted); the stored one must still play.
+                url = clean_url(v["url"])
+                if url != a["url"] and not v.get("unavailable"):
+                    self.db.execute("UPDATE articles SET url=? WHERE id=?", (url, a["id"]))
                 meta = dict(a["meta"], **v["meta"], position=position)
                 meta.setdefault("saved", stamp)
                 if kept:

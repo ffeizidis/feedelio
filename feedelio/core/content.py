@@ -347,7 +347,8 @@ def looks_like_html(body):
 
 
 def video_id(url):
-    embed = embed_url(url)
+    """A YouTube video's id; other players (Vimeo) embed but are not probed."""
+    embed = embed_url(url) if is_youtube(url) else None
     return embed.rsplit("/", 1)[1] if embed else None
 
 

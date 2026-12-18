@@ -375,8 +375,14 @@ def test_a_video_saved_under_a_custom_link_plays_after_the_next_sync(core, monke
     custom = [page([item(1, link="https://vimeo.com/someone/null")])]
     monkeypatch.setattr(vimeo, "request", api(dict(ROUTES, **{"/me/watchlater": custom})))
     core.vimeo_connect("token")
+    core.vimeo_sync()
     with core.db:  # As the previous version stored it.
-        core.db.execute("UPDATE articles SET url='https://vimeo.com/someone/null' WHERE guid='vimeo:video:1'")
+        changed = core.db.execute(
+            "UPDATE articles SET url='https://vimeo.com/someone/null' WHERE guid='vimeo:video:1'"
+        ).rowcount
+    assert changed == 1
+    id = core.rows("SELECT id FROM articles WHERE guid='vimeo:video:1'")[0]["id"]
+    assert core.article(id)["embed"] is None  # The custom link alone finds no player.
     core.vimeo_sync()
     id = core.rows("SELECT id FROM articles WHERE guid='vimeo:video:1'")[0]["id"]
     assert core.article(id)["embed"] == "https://player.vimeo.com/video/1"

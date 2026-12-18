@@ -49,7 +49,12 @@ def listing(get, path, fields=FIELDS):
 
 
 def account(get):
-    return get("/me?fields=name").get("name") or "your Vimeo account"
+    """The account a token reads: its user id and name."""
+    me = get("/me?fields=uri,name")
+    id = (me.get("uri") or "").rsplit("/", 1)[-1]
+    if not id.isdigit():
+        raise ValueError("Vimeo did not say which account this token belongs to.")
+    return id, me.get("name") or "Vimeo account " + id
 
 
 def video(item):

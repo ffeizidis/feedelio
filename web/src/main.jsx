@@ -600,84 +600,109 @@ function VideoPassword({ article, act, notify }) {
     </form>
   );
 }
-// Connects a Vimeo account, whose Watch Later and showcases join the playlists.
+// Connects Vimeo accounts, whose Watch Later and showcases join the playlists.
 function VimeoCard({ data, act, submit }) {
-  const vimeo = data.vimeo || {};
+  const accounts = data.vimeo?.accounts || [];
   return (
     <div className="data-card">
       <h3>Vimeo</h3>
-      {vimeo.connected ? (
-        <>
-          <p>
-            Connected as <strong>{vimeo.account}</strong>. Your Watch Later and
-            showcases are read every half hour and show under Playlists, beside
-            YouTube.{" "}
-            {vimeo.synced
-              ? "Last read " + fullDate(vimeo.synced) + "."
-              : "Reading them now."}
-          </p>
-          {vimeo.error && (
-            <p className="inline-error" role="alert">
-              {vimeo.error}
-            </p>
-          )}
-          <div className="row-actions">
-            <button
-              className="button"
-              onClick={() =>
-                submit(() => act("vimeo_refresh", {}, "Vimeo sync queued"))
-              }
-            >
-              <RefreshCw size={16} /> Sync now
-            </button>
-            <button
-              className="button danger-button"
-              onClick={() =>
-                confirm(
-                  "Disconnect Vimeo? The videos already kept stay; nothing new arrives.",
-                ) &&
-                submit(() => act("vimeo_disconnect", {}, "Vimeo disconnected"))
-              }
-            >
-              Disconnect
-            </button>
-          </div>
-        </>
-      ) : (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const token = new FormData(e.currentTarget).get("token");
-            submit(() =>
-              act(
-                "vimeo_connect",
-                { token },
-                "Vimeo connected · reading your playlists",
-              ),
-            );
-          }}
-        >
-          <p>
-            Keep your Vimeo Watch Later and showcases beside your YouTube
-            playlists. On{" "}
-            <a
-              href="https://developer.vimeo.com/apps"
-              target="_blank"
-              rel="noreferrer"
-            >
-              developer.vimeo.com/apps
-            </a>
-            , create an app, generate a personal access token with the{" "}
-            <strong>Public</strong> and <strong>Private</strong> scopes, and
-            paste it here. It stays on this server, and is part of the full JSON
-            backup along with saved video passwords.
-          </p>
-          <Field label="Personal access token">
-            <input name="token" type="password" autoComplete="off" required />
-          </Field>
-          <button className="primary">Connect Vimeo</button>
-        </form>
+      <p>
+        Each connected account’s Watch Later and showcases are read every half
+        hour and show under Playlists, beside YouTube.
+      </p>
+      {!!accounts.length && (
+        <ul className="vimeo-accounts">
+          {accounts.map((account) => (
+            <li key={account.id || "first"}>
+              <div>
+                <strong>{account.name || "Vimeo account"}</strong>
+                <small>
+                  {account.synced
+                    ? "Last read " + fullDate(account.synced)
+                    : account.error
+                      ? "Not read yet"
+                      : "Reading it now"}
+                </small>
+                {account.error && (
+                  <small className="inline-error" role="alert">
+                    {account.error}
+                  </small>
+                )}
+              </div>
+              <button
+                className="button danger-button"
+                onClick={() =>
+                  confirm(
+                    `Disconnect ${account.name || "this Vimeo account"}? The videos already kept stay; nothing new arrives.`,
+                  ) &&
+                  submit(() =>
+                    act(
+                      "vimeo_disconnect",
+                      { id: account.id },
+                      "Vimeo account disconnected",
+                    ),
+                  )
+                }
+              >
+                Disconnect
+              </button>
+            </li>
+          ))}
+        </ul>
       )}
+      {!!accounts.length && (
+        <button
+          className="button"
+          onClick={() =>
+            submit(() => act("vimeo_refresh", {}, "Vimeo sync queued"))
+          }
+        >
+          <RefreshCw size={16} /> Sync now
+        </button>
+      )}
+      <form
+        className="vimeo-connect"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const form = e.currentTarget;
+          const token = new FormData(form).get("token");
+          submit(() =>
+            act(
+              "vimeo_connect",
+              { token },
+              "Vimeo connected · reading its playlists",
+            ).then(() => form.reset()),
+          );
+        }}
+      >
+        <p>
+          {accounts.length ? "To add another account, create" : "Create"} an app
+          on{" "}
+          <a
+            href="https://developer.vimeo.com/apps"
+            target="_blank"
+            rel="noreferrer"
+          >
+            developer.vimeo.com/apps
+          </a>{" "}
+          while signed in to it, generate a personal access token with the{" "}
+          <strong>Public</strong> and <strong>Private</strong> scopes, and paste
+          it here. Tokens stay on this server, and are part of the full JSON
+          backup along with saved video passwords.
+        </p>
+        <Field
+          label={
+            accounts.length
+              ? "Another account’s personal access token"
+              : "Personal access token"
+          }
+        >
+          <input name="token" type="password" autoComplete="off" required />
+        </Field>
+        <button className="primary">
+          {accounts.length ? "Add Vimeo account" : "Connect Vimeo"}
+        </button>
+      </form>
     </div>
   );
 }

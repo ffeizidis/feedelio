@@ -47,7 +47,7 @@ def api(routes):
 
 
 ROUTES = {
-    "/me": [{"name": "Me"}],
+    "/me": [{"uri": "/users/1", "name": "Me"}],
     "/me/watchlater": [page([item(1), item(2)], next="/me/watchlater?page=2"), page([item(3)])],
     "/me/albums": [page([{"uri": "/users/9/albums/77", "name": "Talks"}])],
     "/me/albums/77/videos": [page([item(4, privacy={"view": "password"})])],
@@ -112,8 +112,8 @@ def test_the_token_never_reaches_the_app_and_the_status_does(core, monkeypatch):
     core.vimeo_connect("secret-token")
     overview = core.overview()
     assert "secret-token" not in str(overview)
-    assert overview["vimeo"]["connected"] and overview["vimeo"]["account"] == "Me"
-    core.vimeo_disconnect()
+    assert overview["vimeo"]["connected"] and overview["vimeo"]["accounts"][0]["name"] == "Me"
+    core.vimeo_disconnect("1")
     assert core.overview()["vimeo"]["connected"] is False
 
 
@@ -133,7 +133,7 @@ def test_a_failed_sync_is_reported(core, monkeypatch):
     monkeypatch.setattr(vimeo, "request", api(dict(ROUTES, **{"/me/watchlater": ValueError("down")})))
     with pytest.raises(ValueError):
         core.vimeo_sync()
-    assert core.overview()["vimeo"]["error"] == "down"
+    assert core.overview()["vimeo"]["accounts"][0]["error"] == "down"
 
 
 def test_a_video_password_is_kept_per_video_and_shown_in_the_reader(core, monkeypatch):
@@ -214,3 +214,93 @@ def test_a_failed_vimeo_sync_can_be_retried_from_the_job_log(core):
 def test_vimeo_articles_are_not_probed_as_youtube_videos():
     assert content.video_id("https://vimeo.com/123") is None
     assert content.video_id("https://www.youtube.com/watch?v=video000001") == "video000001"
+
+
+def accounts(by_token):
+    """Vimeo's API for several accounts: each token sees its own routes."""
+    apis = {token: api(routes) for token, routes in by_token.items()}
+
+    def get(token, path):
+        if token not in apis:
+            raise ValueError("Vimeo refused the access token.")
+        return apis[token](token, path)
+
+    return get
+
+
+SECOND = {
+    "/me": [{"uri": "/users/2", "name": "Other"}],
+    "/me/watchlater": [page([item(7), item(1)])],
+    "/me/albums": [page([])],
+}
+
+
+def test_each_account_keeps_its_own_watch_later(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", accounts({"secret-one": ROUTES, "secret-two": SECOND}))
+    core.vimeo_connect("secret-one")
+    core.vimeo_connect("secret-two")
+    assert core.vimeo_sync() == {"playlists": 3, "new": 6}
+    titles = {p["id"]: p["title"] for p in core.overview()["playlists"]}
+    assert titles == {
+        VIMEO + "watchlater": "Watch later · Me",
+        VIMEO + "2-watchlater": "Watch later · Other",
+        VIMEO + "album-77": "Talks",
+    }
+    assert [c["guid"] for c in saved(core, VIMEO + "2-watchlater")] == ["vimeo:video:7", "vimeo:video:1"]
+    names = [a["name"] for a in core.overview()["vimeo"]["accounts"]]
+    assert names == ["Me", "Other"] and "secret-" not in str(core.overview())
+
+
+def test_connecting_an_account_again_replaces_its_token(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", accounts({"one": ROUTES, "renewed": ROUTES}))
+    core.vimeo_connect("one")
+    core.vimeo_connect("renewed")
+    assert [a["token"] for a in core._stored("vimeo_accounts")] == ["renewed"]
+
+
+def test_one_account_failing_does_not_stop_the_other(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", accounts({"one": ROUTES, "two": SECOND}))
+    core.vimeo_connect("one")
+    core.vimeo_connect("two")
+    monkeypatch.setattr(vimeo, "request", accounts({"two": SECOND}))
+    with pytest.raises(ValueError, match="Me: Vimeo refused"):
+        core.vimeo_sync()
+    status = {a["name"]: a for a in core.overview()["vimeo"]["accounts"]}
+    assert "refused" in status["Me"]["error"] and status["Other"]["synced"] and not status["Other"]["error"]
+    assert len(saved(core, VIMEO + "2-watchlater")) == 2
+
+
+def test_disconnecting_one_account_keeps_the_other_and_the_videos(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", accounts({"one": ROUTES, "two": SECOND}))
+    core.vimeo_connect("one")
+    core.vimeo_connect("two")
+    core.vimeo_sync()
+    core.vimeo_disconnect("1")
+    assert [a["name"] for a in core.overview()["vimeo"]["accounts"]] == ["Other"]
+    assert len(saved(core, VIMEO + "watchlater")) == 3
+
+
+def test_the_first_versions_account_keeps_its_playlist(core, monkeypatch):
+    """A single token stored before accounts were a list keeps vm-watchlater and its state."""
+    monkeypatch.setattr(vimeo, "request", accounts({"old": ROUTES, "two": SECOND}))
+    with core.db:
+        core._setting("vimeo_token", "old")
+        core._setting("vimeo", {"account": "Me", "queued": now()})
+    assert core.overview()["vimeo"]["accounts"] == [{"id": "", "name": "Me", "synced": "", "error": ""}]
+    core.vimeo_sync()
+    first = saved(core, VIMEO + "watchlater")
+    assert len(first) == 3 and core._stored("vimeo_primary") == "1"
+    core.vimeo_connect("two")
+    core.vimeo_sync()
+    assert len(saved(core, VIMEO + "watchlater")) == 3 and len(saved(core, VIMEO + "2-watchlater")) == 2
+    assert core._stored("vimeo_token") is None
+
+
+def test_a_moved_over_account_connected_again_is_not_added_twice(core, monkeypatch):
+    monkeypatch.setattr(vimeo, "request", accounts({"old": ROUTES, "new": ROUTES}))
+    with core.db:
+        core._setting("vimeo_token", "old")
+    core.vimeo_connect("new")
+    assert [(a["id"], a["token"]) for a in core._stored("vimeo_accounts")] == [("1", "new")]
+    core.vimeo_sync()
+    assert {p["id"] for p in core.overview()["playlists"]} == {VIMEO + "watchlater", VIMEO + "album-77"}

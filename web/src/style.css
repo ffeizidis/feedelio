@@ -1587,11 +1587,30 @@ dialog::backdrop {
 .playlist-group + .playlist-group {
   margin-top: var(--space-4);
 }
-.playlist-group > h3 {
-  margin: 0 0 var(--space-1);
-  padding: 0 10px;
-  font: 600 var(--text-sm) / 1.6 var(--sans);
-  color: var(--dim);
+.playlist-group-line {
+  cursor: grab;
+}
+.playlist-group-line .group-move {
+  display: flex;
+  opacity: 0;
+}
+.playlist-group-line:hover .group-move,
+.playlist-group-line:focus-within .group-move {
+  opacity: 1;
+}
+.group-move .icon-button {
+  width: var(--control-sm);
+  height: var(--control-sm);
+  padding: 0;
+}
+.group-move svg {
+  width: 14px;
+  height: 14px;
+}
+.playlist-group.drop-target {
+  border-radius: var(--radius-md);
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
 }
 .video-password {
   display: flex;
@@ -2974,4 +2993,10 @@ dialog::backdrop {
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--muted);
+}
+.playlist-group .pane-empty {
+  margin-left: 31px;
+}
+.secret-field {
+  -webkit-text-security: disc;
 }

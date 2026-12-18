@@ -64,6 +64,8 @@ import {
   MonitorPlay,
   KeyRound,
   Copy,
+  ArrowUp,
+  ArrowDown,
 } from "lucide-react";
 import "./style.css";
 import "@fontsource/italianno/latin-400.css";
@@ -112,6 +114,14 @@ const PLAYLIST_SITES = [
 ];
 const isPlaylist = (id) =>
   PLAYLIST_SITES.some(([prefix]) => (id || "").startsWith(prefix));
+// The sites in the order the sidebar shows them (the playlist_order setting);
+// any site it does not name yet goes last.
+const playlistSites = (order) => [
+  ...(order || [])
+    .map((prefix) => PLAYLIST_SITES.find(([p]) => p === prefix))
+    .filter(Boolean),
+  ...PLAYLIST_SITES.filter(([p]) => !(order || []).includes(p)),
+];
 // Top-level folders for videos or podcasts make pages of their own, apart
 // from All articles; their subfolders and feeds go with them.
 const SECTIONS = ["videos", "podcasts"];
@@ -513,6 +523,20 @@ function RetryJob({ job, act, submit }) {
     </button>
   );
 }
+// A secret that is not a login (a video's password, an API token, a cookie):
+// masked text, because browsers fill any type="password" field with a saved
+// login whatever autocomplete says.
+const SECRET_FIELD = {
+  type: "text",
+  className: "secret-field",
+  autoComplete: "off",
+  autoCapitalize: "off",
+  autoCorrect: "off",
+  spellCheck: false,
+  "data-1p-ignore": true,
+  "data-lpignore": "true",
+  "data-form-type": "other",
+};
 // A Vimeo video's password, kept here to paste into the player when it asks.
 function VideoPassword({ article, act, notify }) {
   const saved = article.video_password || "";
@@ -561,7 +585,7 @@ function VideoPassword({ article, act, notify }) {
       className="video-password"
       onSubmit={(e) => {
         e.preventDefault();
-        const password = new FormData(e.currentTarget).get("password");
+        const password = new FormData(e.currentTarget).get("secret");
         act(
           "video_password",
           { article_id: article.id, password },
@@ -579,11 +603,9 @@ function VideoPassword({ article, act, notify }) {
             : "Password for this video"}
         </span>
         <input
-          name="password"
-          type="password"
+          name="secret"
+          {...SECRET_FIELD}
           defaultValue={saved}
-          autoComplete="off"
-          data-1p-ignore
           autoFocus={editing}
         />
       </label>
@@ -697,7 +719,7 @@ function VimeoCard({ data, act, submit }) {
               : "Personal access token"
           }
         >
-          <input name="token" type="password" autoComplete="off" required />
+          <input name="token" {...SECRET_FIELD} required />
         </Field>
         <button className="primary">
           {accounts.length ? "Add Vimeo account" : "Connect Vimeo"}
@@ -898,6 +920,9 @@ function App() {
       );
     }
   }, [overview.data]);
+  // The playlist site being dragged in the sidebar, and the one under it.
+  const dragSite = useRef(null);
+  const [dropSite, setDropSite] = useState(null);
   const toggleFolder = (id) => {
     const next = { ...collapsed, ["nav" + id]: !collapsed["nav" + id] };
     setCollapsed(next);
@@ -1283,7 +1308,11 @@ function App() {
       } else if (e.key === "n" || e.key === "p") {
         // Next and previous stay among the feeds (or playlists) the pane lists.
         const feeds =
-          view === "youtube" ? data.playlists || [] : data.feeds.filter(inPane);
+          view === "youtube"
+            ? playlistSites(settings.playlist_order).flatMap(([prefix]) =>
+                (data.playlists || []).filter((f) => f.id.startsWith(prefix)),
+              )
+            : data.feeds.filter(inPane);
         const index = feeds.findIndex((f) => f.id === scope.feed_id);
         const feed =
           feeds[
@@ -1682,49 +1711,148 @@ function App() {
           </div>
           <div className="folder-tree" onScroll={showScrollbar}>
             {view === "youtube" ? (
-              PLAYLIST_SITES.map(([prefix, site]) => {
-                const lists = data.playlists.filter((f) =>
-                  f.id.startsWith(prefix),
-                );
-                return (
-                  <section
-                    key={prefix}
-                    className="playlist-group"
-                    aria-label={site + " playlists"}
-                  >
-                    <h3>{site}</h3>
-                    {lists.length ? (
-                      lists
-                        .filter((f) => shown(f))
-                        .map((f) => (
-                          <button
-                            key={f.id}
-                            className={
-                              "feed-line playlist-line " +
-                              (scope.feed_id === f.id ? "active" : "")
-                            }
-                            onClick={() => stream("youtube", { feed_id: f.id })}
-                            {...middleClick("/youtube/f/" + f.id)}
-                          >
-                            <ListVideo size={16} />
-                            <span onMouseEnter={fullOnHover}>{f.title}</span>
-                            <span className="count" data-unread={f.unread}>
-                              {f.unread || ""}
-                            </span>
-                          </button>
-                        ))
-                    ) : (
-                      <p className="pane-empty">
-                        {prefix === "yt-"
-                          ? "No playlists yet. Turn on “Sync YouTube playlists” in the Feedelio Chrome extension, while signed in to YouTube."
-                          : data.vimeo?.connected
-                            ? "Your Watch Later and showcases arrive with the next Vimeo sync."
-                            : "Connect your Vimeo account in Manage library → Import & export to keep your Watch Later and showcases here."}
-                      </p>
-                    )}
-                  </section>
-                );
-              })
+              playlistSites(settings.playlist_order).map(
+                ([prefix, site], index, sites) => {
+                  const lists = data.playlists.filter((f) =>
+                    f.id.startsWith(prefix),
+                  );
+                  const key = "playlists-" + prefix;
+                  const closed = !!collapsed["nav" + key];
+                  const unread = lists.reduce((n, f) => n + f.unread, 0);
+                  // Moves this site to another place among the sites.
+                  const move = (to) => {
+                    const order = sites
+                      .map(([p]) => p)
+                      .filter((p) => p !== prefix);
+                    order.splice(to, 0, prefix);
+                    pref("playlist_order", order);
+                  };
+                  return (
+                    <section
+                      key={prefix}
+                      className={
+                        "playlist-group" +
+                        (dropSite === prefix && dragSite.current !== prefix
+                          ? " drop-target"
+                          : "")
+                      }
+                      aria-label={site + " playlists"}
+                      onDragOver={(e) => {
+                        if (!dragSite.current) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                        setDropSite(prefix);
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget))
+                          setDropSite(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const from = dragSite.current;
+                        dragSite.current = null;
+                        setDropSite(null);
+                        if (!from || from === prefix) return;
+                        const order = sites
+                          .map(([p]) => p)
+                          .filter((p) => p !== from);
+                        order.splice(index, 0, from); // It takes the place of the one it is dropped on.
+                        pref("playlist_order", order);
+                      }}
+                    >
+                      <div
+                        className="folder-line playlist-group-line"
+                        style={{ paddingLeft: 12 }}
+                        draggable
+                        title={"Drag to move " + site}
+                        onDragStart={(e) => {
+                          dragSite.current = prefix;
+                          e.dataTransfer.effectAllowed = "move";
+                          e.dataTransfer.setData("text/plain", site);
+                        }}
+                        onDragEnd={() => {
+                          dragSite.current = null;
+                          setDropSite(null);
+                        }}
+                      >
+                        <button
+                          className="disclosure"
+                          aria-label={(closed ? "Expand " : "Collapse ") + site}
+                          aria-expanded={!closed}
+                          onClick={() => toggleFolder(key)}
+                        >
+                          {closed ? (
+                            <ChevronRight size={14} />
+                          ) : (
+                            <ChevronDown size={14} />
+                          )}
+                        </button>
+                        <button
+                          aria-expanded={!closed}
+                          onClick={() => toggleFolder(key)}
+                        >
+                          <Folder size={16} />
+                          <span>{site}</span>
+                          <span className="count" data-unread={unread}>
+                            {unread || ""}
+                          </span>
+                        </button>
+                        <span className="group-move">
+                          {index > 0 && (
+                            <IconButton
+                              icon={ArrowUp}
+                              label={"Move " + site + " up"}
+                              onClick={() => move(index - 1)}
+                            />
+                          )}
+                          {index < sites.length - 1 && (
+                            <IconButton
+                              icon={ArrowDown}
+                              label={"Move " + site + " down"}
+                              onClick={() => move(index + 1)}
+                            />
+                          )}
+                        </span>
+                      </div>
+                      {!closed &&
+                        (lists.length ? (
+                          lists
+                            .filter((f) => shown(f))
+                            .map((f) => (
+                              <button
+                                key={f.id}
+                                className={
+                                  "feed-line playlist-line " +
+                                  (scope.feed_id === f.id ? "active" : "")
+                                }
+                                style={{ paddingLeft: 41 }}
+                                onClick={() =>
+                                  stream("youtube", { feed_id: f.id })
+                                }
+                                {...middleClick("/youtube/f/" + f.id)}
+                              >
+                                <ListVideo size={16} />
+                                <span onMouseEnter={fullOnHover}>
+                                  {f.title}
+                                </span>
+                                <span className="count" data-unread={f.unread}>
+                                  {f.unread || ""}
+                                </span>
+                              </button>
+                            ))
+                        ) : (
+                          <p className="pane-empty">
+                            {prefix === "yt-"
+                              ? "No playlists yet. Turn on “Sync YouTube playlists” in the Feedelio Chrome extension, while signed in to YouTube."
+                              : data.vimeo?.connected
+                                ? "Your Watch Later and showcases arrive with the next Vimeo sync."
+                                : "Connect your Vimeo account in Manage library → Import & export to keep your Watch Later and showcases here."}
+                          </p>
+                        ))}
+                    </section>
+                  );
+                },
+              )
             ) : paneFeeds.length ? (
               paneTree
             ) : paneView === "bookmarks" ? (
@@ -3518,8 +3646,7 @@ function FeedEditor({ feed: f, data, act, onBack }) {
       >
         <input
           name="cookie"
-          type="password"
-          autoComplete="off"
+          {...SECRET_FIELD}
           defaultValue={f.options.cookie || ""}
         />
       </Field>

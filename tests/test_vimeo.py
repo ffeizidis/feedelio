@@ -353,3 +353,30 @@ def test_a_showcase_read_in_part_keeps_its_videos_and_fails_the_job(core, monkey
     with pytest.raises(ValueError, match="Could not read all of Talks"):
         core.vimeo_sync()
     assert len(saved(core, VIMEO + "album-77")) == 1 and len(saved(core, VIMEO + "watchlater")) == 3
+
+
+def test_the_playlist_order_names_each_site_once(core):
+    assert core.save_settings({"playlist_order": ["vm-", "yt-"]})["playlist_order"] == ["vm-", "yt-"]
+    for bad in (["yt-"], ["yt-", "yt-"], "yt-vm-", ["yt-", "vm-", "x-"]):
+        with pytest.raises(ValueError):
+            core.save_settings({"playlist_order": bad})
+
+
+def test_a_custom_vimeo_link_is_kept_as_one_its_player_is_found_from():
+    assert (
+        vimeo.video(item(128674604, link="https://vimeo.com/someone/null"))["url"]
+        == "https://vimeo.com/128674604"
+    )
+    assert vimeo.video(item(5, link="https://vimeo.com/5/abc123"))["url"] == "https://vimeo.com/5/abc123"
+    assert vimeo.video(item(5, link="https://vimeo.com/6"))["url"] == "https://vimeo.com/5"
+
+
+def test_a_video_saved_under_a_custom_link_plays_after_the_next_sync(core, monkeypatch):
+    custom = [page([item(1, link="https://vimeo.com/someone/null")])]
+    monkeypatch.setattr(vimeo, "request", api(dict(ROUTES, **{"/me/watchlater": custom})))
+    core.vimeo_connect("token")
+    with core.db:  # As the previous version stored it.
+        core.db.execute("UPDATE articles SET url='https://vimeo.com/someone/null' WHERE guid='vimeo:video:1'")
+    core.vimeo_sync()
+    id = core.rows("SELECT id FROM articles WHERE guid='vimeo:video:1'")[0]["id"]
+    assert core.article(id)["embed"] == "https://player.vimeo.com/video/1"

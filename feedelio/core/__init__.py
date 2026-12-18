@@ -104,6 +104,7 @@ DEFAULTS = dict(
     new_feed_read=True,
     extract_articles=True,
     collapsed_folders=[],
+    playlist_order=["yt-", "vm-"],
     youtube_checked="",
     maintained="",
 )
@@ -678,6 +679,9 @@ class Core:
         ):
             if not isinstance(merged[key], bool):
                 raise ValueError(f"{key} must be a boolean.")
+        order = merged["playlist_order"]
+        if not isinstance(order, list) or sorted(map(str, order)) != sorted(DEFAULTS["playlist_order"]):
+            raise ValueError("playlist_order must name each playlist site once.")
         if merged["invidious"]:
             safe_url(merged["invidious"])
             local_frame_origin(merged["invidious"])

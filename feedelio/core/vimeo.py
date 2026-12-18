@@ -5,6 +5,8 @@ a personal access token (developer.vimeo.com/apps, Public and Private scopes),
 which stays on this server.
 """
 
+import re
+
 import httpx
 
 from .content import USER_AGENT
@@ -57,6 +59,14 @@ def account(get):
     return id, me.get("name") or "Vimeo account " + id
 
 
+def playable_link(link, id):
+    """vimeo.com/<id>, or vimeo.com/<id>/<hash> for an unlisted video: the forms its
+    player can be found from. A custom link (vimeo.com/<user>/<name>) becomes the first."""
+    if re.fullmatch(rf"https://vimeo\.com/{id}(/[0-9a-f]+)?/?", link):
+        return link.rstrip("/")
+    return f"https://vimeo.com/{id}"
+
+
 def video(item):
     """What is kept of a video, or None for an item that is not one."""
     id = (item.get("uri") or "").rsplit("/", 1)[-1].split(":")[0]
@@ -67,7 +77,7 @@ def video(item):
     return {
         "id": id,
         "title": item.get("name") or "",
-        "url": item.get("link") or f"https://vimeo.com/{id}",
+        "url": playable_link(item.get("link") or "", id),
         "author": (item.get("user") or {}).get("name") or "",
         "body": item.get("description") or "",
         "duration": int(item.get("duration") or 0),

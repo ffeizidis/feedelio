@@ -1025,7 +1025,9 @@ def test_saved_youtube_playlists_have_their_own_view_and_keep_lost_videos(core, 
         youtube.click()
         expect(page).to_have_url(web_server + "/youtube")
         expect(page.locator(".sidebar h2")).to_have_text("PLAYLISTS")
-        expect(page.locator(".playlist-group h3")).to_have_text(["YouTube", "Vimeo"])
+        expect(page.locator(".playlist-group-line")).to_have_text(
+            [re.compile("YouTube"), re.compile("Vimeo")]
+        )
         expect(page.locator(".playlist-line")).to_have_text([re.compile("Bread"), re.compile("Watch later")])
         expect(page.get_by_role("region", name="Vimeo playlists")).to_contain_text(
             "Connect your Vimeo account"
@@ -1099,6 +1101,9 @@ def test_vimeo_playlists_sit_under_their_own_heading_and_keep_a_video_password(c
         )
         box = page.locator(".video-password")
         expect(box).to_contain_text("This video asks for a password")
+        # Not a login field, so the browser's password manager leaves it alone.
+        expect(box.locator("input")).to_have_attribute("type", "text")
+        expect(box.locator("input")).to_have_attribute("autocomplete", "off")
         box.locator("input").fill("hunter2")
         box.get_by_role("button", name="Save").click()
         expect(box.locator("code")).to_have_text("•••••••")
@@ -1113,10 +1118,42 @@ def test_vimeo_playlists_sit_under_their_own_heading_and_keep_a_video_password(c
         # Another account is added from the same card, each listed with its own controls.
         routes["/me"] = {"uri": "/users/2", "name": "Other"}
         page.goto(web_server + "/library/data")
-        page.get_by_label("Another account’s personal access token").fill("token-two")
+        token = page.get_by_label("Another account’s personal access token")
+        expect(token).to_have_attribute("type", "text")
+        token.fill("token-two")
         page.get_by_role("button", name="Add Vimeo account").click()
         expect(page.locator(".vimeo-accounts strong")).to_have_text(["Me", "Other"])
         expect(page.locator(".vimeo-accounts").get_by_role("button", name="Disconnect")).to_have_count(2)
+        browser.close()
+
+
+def test_playlist_sites_collapse_and_move_and_stay_that_way(core, web_server):
+    core.youtube_sync([{"id": "WL", "title": "Watch later", "videos": [{"id": "video000001", "title": "Y"}]}])
+
+    with sync_playwright() as play:
+        browser = play.chromium.launch()
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(web_server + "/youtube")
+        groups = page.locator(".playlist-group-line")
+        youtube = page.get_by_role("region", name="YouTube playlists")
+        expect(groups).to_have_text([re.compile("YouTube"), re.compile("Vimeo")])
+        expect(youtube.locator(".count").first).to_have_text("1")
+
+        page.get_by_role("button", name="Collapse YouTube").click()
+        expect(youtube.locator(".playlist-line")).to_have_count(0)
+        page.get_by_role("button", name="Move Vimeo up").click()
+        expect(groups).to_have_text([re.compile("Vimeo"), re.compile("YouTube")])
+        page.reload()
+        expect(groups).to_have_text([re.compile("Vimeo"), re.compile("YouTube")])
+        expect(page.get_by_role("button", name="Expand YouTube")).to_be_visible()
+        expect(youtube.locator(".playlist-line")).to_have_count(0)
+
+        # Dragged back above Vimeo, and opened again.
+        groups.filter(has_text="YouTube").drag_to(groups.filter(has_text="Vimeo"))
+        expect(groups).to_have_text([re.compile("YouTube"), re.compile("Vimeo")])
+        page.get_by_role("button", name="Expand YouTube").click()
+        expect(youtube.locator(".playlist-line")).to_have_text([re.compile("Watch later")])
+        assert core.settings()["playlist_order"] == ["yt-", "vm-"]
         browser.close()
 
 

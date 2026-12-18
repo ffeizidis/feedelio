@@ -1019,13 +1019,17 @@ def test_saved_youtube_playlists_have_their_own_view_and_keep_lost_videos(core, 
         page.goto(web_server)
         expect(page.locator(".article-row")).to_have_count(0)  # Not among the subscriptions.
         youtube = page.get_by_role("navigation", name="Streams").get_by_role(
-            "button", name="YouTube", exact=True
+            "button", name="Playlists", exact=True
         )
         expect(youtube.locator(".badge")).to_have_text("2")
         youtube.click()
         expect(page).to_have_url(web_server + "/youtube")
         expect(page.locator(".sidebar h2")).to_have_text("PLAYLISTS")
+        expect(page.locator(".playlist-group h3")).to_have_text(["YouTube", "Vimeo"])
         expect(page.locator(".playlist-line")).to_have_text([re.compile("Bread"), re.compile("Watch later")])
+        expect(page.get_by_role("region", name="Vimeo playlists")).to_contain_text(
+            "Connect your Vimeo account"
+        )
         page.locator(".playlist-line", has_text="Bread").click()
         expect(page).to_have_url(web_server + "/youtube/f/yt-PLbread")
         expect(page.locator(".list-heading h1")).to_have_text("Bread")
@@ -1055,6 +1059,57 @@ def test_saved_youtube_playlists_have_their_own_view_and_keep_lost_videos(core, 
         # A reload of the playlist's address lands on it again.
         page.goto(web_server + "/youtube/f/yt-PLbread")
         expect(page.locator(".playlist-line.active")).to_have_text(re.compile("Bread"))
+        browser.close()
+
+
+def test_vimeo_playlists_sit_under_their_own_heading_and_keep_a_video_password(core, web_server, monkeypatch):
+    from feedelio.core import vimeo
+
+    clip = {
+        "uri": "/videos/42",
+        "name": "Private talk",
+        "link": "https://vimeo.com/42",
+        "user": {"name": "Speaker"},
+        "privacy": {"view": "password"},
+    }
+    routes = {
+        "/me": {"name": "Me"},
+        "/me/watchlater": {"data": [clip], "paging": {}},
+        "/me/albums": {"data": [], "paging": {}},
+    }
+    monkeypatch.setattr(vimeo, "request", lambda token, path: routes[path.split("?")[0]])
+    core.vimeo_connect("token")
+    core.vimeo_sync()
+
+    with sync_playwright() as play:
+        browser = play.chromium.launch()
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        context.grant_permissions(["clipboard-read", "clipboard-write"], origin=web_server)
+        page = context.new_page()
+        page.goto(web_server + "/youtube")
+        vimeo_lists = page.get_by_role("region", name="Vimeo playlists")
+        expect(vimeo_lists.locator(".playlist-line")).to_have_text([re.compile("Watch later")])
+        vimeo_lists.locator(".playlist-line").click()
+        expect(page).to_have_url(web_server + "/youtube/f/vm-watchlater")
+        row = page.locator(".article-row", has_text="Private talk")
+        expect(row.get_by_label("Needs a password")).to_be_visible()
+        row.locator(".row-title").click()
+        expect(page.locator(".video-box iframe")).to_have_attribute(
+            "src", "https://player.vimeo.com/video/42"
+        )
+        box = page.locator(".video-password")
+        expect(box).to_contain_text("This video asks for a password")
+        box.locator("input").fill("hunter2")
+        box.get_by_role("button", name="Save").click()
+        expect(box.locator("code")).to_have_text("•••••••")
+        box.get_by_role("button", name="Show the password").click()
+        expect(box.locator("code")).to_have_text("hunter2")
+        box.get_by_role("button", name="Copy the password").click()
+        expect(page.locator(".toast")).to_contain_text("Password copied")
+        assert page.evaluate("navigator.clipboard.readText()") == "hunter2"
+        # It is still there after a reload.
+        page.reload()
+        expect(page.locator(".video-password code")).to_have_text("•••••••")
         browser.close()
 
 

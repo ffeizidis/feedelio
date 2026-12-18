@@ -62,6 +62,8 @@ import {
   Filter,
   ListVideo,
   MonitorPlay,
+  KeyRound,
+  Copy,
 } from "lucide-react";
 import "./style.css";
 import "@fontsource/italianno/latin-400.css";
@@ -102,8 +104,14 @@ const TRAY_WIDTH = 64;
 // Chrome's Reading List arrives as one hidden feed; its articles show under
 // the website they are on, in their own view.
 const READING_LIST = "chrome";
-// Each saved YouTube playlist is a feed with this prefix, in a view of its own.
-const isPlaylist = (id) => (id || "").startsWith("yt-");
+// Each saved YouTube or Vimeo playlist is a feed with one of these prefixes,
+// in a view of its own: the sidebar lists each site's playlists apart.
+const PLAYLIST_SITES = [
+  ["yt-", "YouTube"],
+  ["vm-", "Vimeo"],
+];
+const isPlaylist = (id) =>
+  PLAYLIST_SITES.some(([prefix]) => (id || "").startsWith(prefix));
 // Top-level folders for videos or podcasts make pages of their own, apart
 // from All articles; their subfolders and feeds go with them.
 const SECTIONS = ["videos", "podcasts"];
@@ -389,7 +397,7 @@ const VIEW_TITLES = {
   reading: "Reading list",
   videos: "Videos",
   podcasts: "Podcasts",
-  youtube: "YouTube",
+  youtube: "Playlists",
   history: "Recently read",
 };
 const streamTitle = (data, view, scope, q) =>
@@ -420,9 +428,10 @@ function VideoStatus({ meta }) {
 function ArticleMarks({ item }) {
   const url = item.url || "";
   const video =
-    /^https?:\/\/(www\.|m\.)?(youtube\.com\/(watch|shorts|embed)|youtu\.be\/)/.test(
+    /^https?:\/\/(www\.|m\.)?(youtube\.com\/(watch|shorts|embed)|youtu\.be\/|vimeo\.com\/\d)/.test(
       url,
     );
+  const password = !!item.meta?.password_protected;
   const short =
     item.tags.includes("short") || /youtube\.com\/shorts\//.test(url);
   const paywall = item.tags.includes("paywall");
@@ -433,6 +442,7 @@ function ArticleMarks({ item }) {
       {video && !short && <Video size={15} aria-label="Video" />}
       {!video && !!item.audio && <Podcast size={15} aria-label="Podcast" />}
       {paywall && <Lock size={15} aria-label="Paywalled" />}
+      {password && <KeyRound size={15} aria-label="Needs a password" />}
     </span>
   );
 }
@@ -501,6 +511,174 @@ function RetryJob({ job, act, submit }) {
     >
       Retry
     </button>
+  );
+}
+// A Vimeo video's password, kept here to paste into the player when it asks.
+function VideoPassword({ article, act, notify }) {
+  const saved = article.video_password || "";
+  const [shown, setShown] = useState(false);
+  const [editing, setEditing] = useState(false);
+  if (!saved && !editing && !article.meta?.password_protected)
+    return (
+      <button
+        className="text-button video-password-add"
+        onClick={() => setEditing(true)}
+      >
+        <KeyRound size={14} /> Save a password for this video
+      </button>
+    );
+  if (saved && !editing)
+    return (
+      <div className="video-password">
+        <KeyRound size={15} />
+        <span>Password</span>
+        <code>{shown ? saved : "•".repeat(Math.min(saved.length, 12))}</code>
+        <IconButton
+          icon={shown ? EyeOff : Eye}
+          label={shown ? "Hide the password" : "Show the password"}
+          aria-pressed={shown}
+          onClick={() => setShown(!shown)}
+        />
+        <IconButton
+          icon={Copy}
+          label="Copy the password"
+          onClick={() =>
+            navigator.clipboard
+              .writeText(saved)
+              .then(() => notify("Password copied · paste it into the player"))
+              .catch(() => notify("Could not copy the password", true))
+          }
+        />
+        <IconButton
+          icon={Pencil}
+          label="Change the password"
+          onClick={() => setEditing(true)}
+        />
+      </div>
+    );
+  return (
+    <form
+      className="video-password"
+      onSubmit={(e) => {
+        e.preventDefault();
+        const password = new FormData(e.currentTarget).get("password");
+        act(
+          "video_password",
+          { article_id: article.id, password },
+          password.trim() ? "Password saved" : "Password removed",
+        )
+          .then(() => setEditing(false))
+          .catch(() => {});
+      }}
+    >
+      <KeyRound size={15} />
+      <label>
+        <span>
+          {article.meta?.password_protected
+            ? "This video asks for a password. Save it here to paste into the player."
+            : "Password for this video"}
+        </span>
+        <input
+          name="password"
+          type="password"
+          defaultValue={saved}
+          autoComplete="off"
+          data-1p-ignore
+          autoFocus={editing}
+        />
+      </label>
+      <button className="button">Save</button>
+      {editing && (
+        <button
+          type="button"
+          className="text-button"
+          onClick={() => setEditing(false)}
+        >
+          Cancel
+        </button>
+      )}
+    </form>
+  );
+}
+// Connects a Vimeo account, whose Watch Later and showcases join the playlists.
+function VimeoCard({ data, act, submit }) {
+  const vimeo = data.vimeo || {};
+  return (
+    <div className="data-card">
+      <h3>Vimeo</h3>
+      {vimeo.connected ? (
+        <>
+          <p>
+            Connected as <strong>{vimeo.account}</strong>. Your Watch Later and
+            showcases are read every half hour and show under Playlists, beside
+            YouTube.{" "}
+            {vimeo.synced
+              ? "Last read " + fullDate(vimeo.synced) + "."
+              : "Reading them now."}
+          </p>
+          {vimeo.error && (
+            <p className="inline-error" role="alert">
+              {vimeo.error}
+            </p>
+          )}
+          <div className="row-actions">
+            <button
+              className="button"
+              onClick={() =>
+                submit(() => act("vimeo_refresh", {}, "Vimeo sync queued"))
+              }
+            >
+              <RefreshCw size={16} /> Sync now
+            </button>
+            <button
+              className="button danger-button"
+              onClick={() =>
+                confirm(
+                  "Disconnect Vimeo? The videos already kept stay; nothing new arrives.",
+                ) &&
+                submit(() => act("vimeo_disconnect", {}, "Vimeo disconnected"))
+              }
+            >
+              Disconnect
+            </button>
+          </div>
+        </>
+      ) : (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const token = new FormData(e.currentTarget).get("token");
+            submit(() =>
+              act(
+                "vimeo_connect",
+                { token },
+                "Vimeo connected · reading your playlists",
+              ),
+            );
+          }}
+        >
+          <p>
+            Keep your Vimeo Watch Later and showcases beside your YouTube
+            playlists. On{" "}
+            <a
+              href="https://developer.vimeo.com/apps"
+              target="_blank"
+              rel="noreferrer"
+            >
+              developer.vimeo.com/apps
+            </a>
+            , create an app, generate a personal access token with the{" "}
+            <strong>Public</strong> and <strong>Private</strong> scopes, and
+            paste it here. It stays on this server, and is part of the full JSON
+            backup along with saved video passwords.
+          </p>
+          <Field label="Personal access token">
+            <input name="token" type="password" autoComplete="off" required />
+          </Field>
+          <button className="primary">Connect Vimeo</button>
+        </form>
+      )}
+    </div>
   );
 }
 function IconButton({ icon: Icon, label, ...props }) {
@@ -1394,7 +1572,7 @@ function App() {
         [
           "youtube",
           ListVideo,
-          "YouTube",
+          "Playlists",
           () => stream("youtube"),
           onStream("youtube"),
           data.counts.youtube,
@@ -1479,32 +1657,49 @@ function App() {
           </div>
           <div className="folder-tree" onScroll={showScrollbar}>
             {view === "youtube" ? (
-              data.playlists.length ? (
-                data.playlists
-                  .filter((f) => shown(f))
-                  .map((f) => (
-                    <button
-                      key={f.id}
-                      className={
-                        "feed-line playlist-line " +
-                        (scope.feed_id === f.id ? "active" : "")
-                      }
-                      onClick={() => stream("youtube", { feed_id: f.id })}
-                      {...middleClick("/youtube/f/" + f.id)}
-                    >
-                      <ListVideo size={16} />
-                      <span onMouseEnter={fullOnHover}>{f.title}</span>
-                      <span className="count" data-unread={f.unread}>
-                        {f.unread || ""}
-                      </span>
-                    </button>
-                  ))
-              ) : (
-                <p className="pane-empty">
-                  No playlists yet. Turn on “Sync YouTube playlists” in the
-                  Feedelio Chrome extension, while signed in to YouTube.
-                </p>
-              )
+              PLAYLIST_SITES.map(([prefix, site]) => {
+                const lists = data.playlists.filter((f) =>
+                  f.id.startsWith(prefix),
+                );
+                return (
+                  <section
+                    key={prefix}
+                    className="playlist-group"
+                    aria-label={site + " playlists"}
+                  >
+                    <h3>{site}</h3>
+                    {lists.length ? (
+                      lists
+                        .filter((f) => shown(f))
+                        .map((f) => (
+                          <button
+                            key={f.id}
+                            className={
+                              "feed-line playlist-line " +
+                              (scope.feed_id === f.id ? "active" : "")
+                            }
+                            onClick={() => stream("youtube", { feed_id: f.id })}
+                            {...middleClick("/youtube/f/" + f.id)}
+                          >
+                            <ListVideo size={16} />
+                            <span onMouseEnter={fullOnHover}>{f.title}</span>
+                            <span className="count" data-unread={f.unread}>
+                              {f.unread || ""}
+                            </span>
+                          </button>
+                        ))
+                    ) : (
+                      <p className="pane-empty">
+                        {prefix === "yt-"
+                          ? "No playlists yet. Turn on “Sync YouTube playlists” in the Feedelio Chrome extension, while signed in to YouTube."
+                          : data.vimeo?.connected
+                            ? "Your Watch Later and showcases arrive with the next Vimeo sync."
+                            : "Connect your Vimeo account in Manage library → Import & export to keep your Watch Later and showcases here."}
+                      </p>
+                    )}
+                  </section>
+                );
+              })
             ) : paneFeeds.length ? (
               paneTree
             ) : paneView === "bookmarks" ? (
@@ -1736,7 +1931,7 @@ function App() {
                   : view === "reading"
                     ? "Pages you add to Chrome’s Reading List show here, through the Feedelio companion extension (Manage library → Import & export)."
                     : view === "youtube"
-                      ? "Your YouTube playlists, Watch Later included, show here through the Feedelio companion extension. Each video is kept even if YouTube later removes it."
+                      ? "Your YouTube playlists show here through the Feedelio companion extension, and your Vimeo Watch Later and showcases once you connect Vimeo in Manage library → Import & export."
                       : data.feeds.length
                         ? "You’re all caught up here. New articles will arrive automatically."
                         : "The things you love to read will find a home here."}
@@ -1812,10 +2007,14 @@ function App() {
                   // Middle click opens the original in a new tab, like a link.
                   {...middleClick(item.url)}
                 >
-                  {item.meta?.thumbnail && (
+                  {(item.meta?.thumbnail || item.meta?.picture) && (
                     <img
                       className="row-thumb"
-                      src={"/api/thumbs/" + item.meta.video_id}
+                      src={
+                        item.meta.thumbnail
+                          ? "/api/thumbs/" + item.meta.video_id
+                          : item.meta.picture
+                      }
                       alt=""
                       loading="lazy"
                     />
@@ -2003,7 +2202,10 @@ function App() {
                           src={
                             a.embed +
                             (videoStart != null
-                              ? "?start=" + videoStart + "&autoplay=1"
+                              ? (a.embed.includes("?") ? "&" : "?") +
+                                "start=" +
+                                videoStart +
+                                "&autoplay=1"
                               : "")
                           }
                           allow="autoplay; fullscreen; picture-in-picture"
@@ -2014,10 +2216,21 @@ function App() {
                       </div>
                     )
                   )}
+                  {(a.guid || "").startsWith("vimeo:video:") && (
+                    <VideoPassword
+                      key={a.id}
+                      article={a}
+                      act={act}
+                      notify={notify}
+                    />
+                  )}
                   {a.meta?.left_playlist && (
                     <p className="video-gone-note">
-                      Removed from the playlist on YouTube ·{" "}
-                      {fullDate(a.meta.left_playlist)}
+                      Removed from the playlist on{" "}
+                      {(a.guid || "").startsWith("vimeo:")
+                        ? "Vimeo"
+                        : "YouTube"}{" "}
+                      · {fullDate(a.meta.left_playlist)}
                     </p>
                   )}
                   {!!a.meta?.chapters?.length && (
@@ -3611,6 +3824,7 @@ function DataSettings({ data, act, submit }) {
         </Field>
         <button className="primary">Save settings</button>
       </form>
+      <VimeoCard data={data} act={act} submit={submit} />
       <div className="data-card">
         <h3>Chrome & browser integration</h3>
         <p>

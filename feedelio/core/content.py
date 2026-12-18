@@ -324,6 +324,10 @@ def embed_url(url, invidious=""):
         video = parts.path.strip("/")
     if video and regex.fullmatch(r"[\w-]{11}", video):
         return f"{invidious.rstrip('/') or 'https://www.youtube-nocookie.com'}/embed/{video}"
+    # vimeo.com/<id>, or vimeo.com/<id>/<hash> for an unlisted video.
+    vimeo = regex.fullmatch(r"/(\d+)(?:/([0-9a-f]+))?/?", parts.path)
+    if (parts.hostname or "").removeprefix("www.") == "vimeo.com" and vimeo:
+        return f"https://player.vimeo.com/video/{vimeo[1]}" + (f"?h={vimeo[2]}" if vimeo[2] else "")
     return None
 
 

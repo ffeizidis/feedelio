@@ -162,8 +162,9 @@ The single access token provides an HTTP-only, SameSite session cookie or Bearer
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
 | `FEEDELIO_DATA` | `data` (`/data` in Docker) | Persistent library directory |
-| `FEEDELIO_NO_AUTH` | `0` (`1` in Compose) | Disable login for localhost-published Docker; overrides any token |
-| `FEEDELIO_TOKEN` | empty | Optional single-user access token; required for remotely exposed instances |
+| `FEEDELIO_NO_AUTH` | `0` (`1` in Compose) | Disable login for localhost-published Docker when `FEEDELIO_TOKEN` is empty |
+| `FEEDELIO_TOKEN` | empty | Optional single-user access token; required for remotely exposed instances (always takes precedence over `FEEDELIO_NO_AUTH`) |
+| `FEEDELIO_SECURE_COOKIE` | `0` | Force the `Secure` cookie attribute behind a TLS-terminating reverse proxy when `1` |
 | `FEEDELIO_STATIC` | `web/dist` | Built frontend directory |
 | `FEEDELIO_ALLOW_PRIVATE_NETWORK` | `0` | Allow private-network feeds/proxies when `1` |
 | `FEEDELIO_MAX_EPISODE_MB` | `500` | Maximum bytes per downloaded episode, in MiB |

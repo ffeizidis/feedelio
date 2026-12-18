@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 if docker compose version >/dev/null 2>&1; then
   docker compose build
-  project=${COMPOSE_PROJECT_NAME:-$(basename "$PWD")}
+  project=${COMPOSE_PROJECT_NAME:-$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')}
   if docker volume inspect "${project}_feedelio-data" >/dev/null 2>&1; then
     docker compose stop
     deploy/migrate-volume.sh "${project}_feedelio-data" feedelio-data feedelio:local

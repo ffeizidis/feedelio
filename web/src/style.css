@@ -1120,6 +1120,8 @@ dialog::backdrop {
   border-radius: var(--radius-md);
   min-width: 0;
   cursor: default;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 38px;
 }
 .article-row:hover {
   background: var(--raised);

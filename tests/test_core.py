@@ -280,9 +280,13 @@ def test_opml_nested_roundtrip_and_backup_restore(core, site, tmp_path):
     core.change_articles([a["id"]], starred=True, read=True, tags=["science"])
     core.save_settings({"theme": "dark"})
     backup = core.backup()
+    # A backup from anywhere is cleaned like a fetched page, once, as it comes in.
+    backup["tables"]["articles"][0]["body"] += '<script>alert(1)</script><p onclick="x()">Hi</p>'
     with Core(tmp_path / "restored") as restored:
         assert restored.restore(backup)["restored"] == 1
         assert restored.article(a["id"])["starred"] == 1
+        body = restored.article(a["id"])["body"]
+        assert "<script" not in body and "onclick" not in body and "Hi" in body
         assert restored.settings()["theme"] == "dark"
         assert restored.articles(q="independent")["total"] == 1
         assert restored.export_opml() == core.export_opml()

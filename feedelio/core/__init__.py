@@ -213,7 +213,23 @@ class LockedStorage(Storage):
 
         def locked(*args, **kwargs):
             with READER_LOCK:
-                return attr(*args, **kwargs)
+                result = attr(*args, **kwargs)
+            if inspect.isgenerator(result):
+
+                def locked_gen():
+                    try:
+                        while True:
+                            with READER_LOCK:
+                                item = next(result)
+                            yield item
+                    except StopIteration:
+                        return
+                    finally:
+                        with READER_LOCK:
+                            result.close()
+
+                return locked_gen()
+            return result
 
         return locked
 
@@ -316,12 +332,21 @@ def clean_conditions(conditions):
 
 
 def replacement_error(compiled, value):
-    """Report a rewrite template referring to a group its pattern cannot capture."""
-    for number, name in regex.findall(r"\\(\d+)|\\g<([^>]*)>", value or ""):
-        if number and int(number) > compiled.groups:
-            return f"There is no group {number} to substitute."
-        if name and name not in compiled.groupindex:
-            return f"There is no group named {name!r} to substitute."
+    """Report a rewrite template that fails against any of the rule's patterns."""
+    patterns = compiled if isinstance(compiled, (list, tuple)) else [compiled]
+    text = value or ""
+    for pattern in patterns:
+        for number, name in regex.findall(r"\\(\d+)|\\g<([^>]*)>", text):
+            if number and int(number) > pattern.groups:
+                return f"There is no group {number} to substitute."
+            if name and name not in pattern.groupindex:
+                return f"There is no group named {name!r} to substitute."
+        names = {i: n for n, i in pattern.groupindex.items()}
+        probe = "".join(f"(?P<{names[i]}>)" if i in names else "()" for i in range(1, pattern.groups + 1))
+        try:
+            regex.compile(probe).sub(text, "")
+        except regex.error as error:
+            return f"Invalid replacement: {error}"
     return None
 
 
@@ -484,6 +509,7 @@ class Core:
                 ("duration", "INTEGER NOT NULL DEFAULT 0"),
                 ("meta", "TEXT NOT NULL DEFAULT '{}'"),
                 ("upcoming", "INTEGER NOT NULL DEFAULT 0"),
+                ("duplicate_of", "TEXT"),
             ):
                 if name in columns:
                     continue
@@ -545,6 +571,10 @@ class Core:
             "title_similarity", 2, lambda a, b: ratio(a.casefold(), b.casefold()), deterministic=True
         )
         self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA cache_size=-32000")
+        self.db.execute("PRAGMA temp_store=MEMORY")
+        self.db.execute("PRAGMA mmap_size=268435456")
 
     def __enter__(self):
         return self
@@ -619,7 +649,11 @@ class Core:
             ("sidebar_width", 180, 600),
             ("list_width", 300, 1000),
         ]:
-            if not isinstance(merged[key], (int, float)) or not lo <= merged[key] <= hi:
+            if (
+                isinstance(merged[key], bool)
+                or not isinstance(merged[key], (int, float))
+                or not lo <= merged[key] <= hi
+            ):
                 raise ValueError(f"{key} must be between {lo} and {hi}.")
         for key, choices in {
             "accent": ("blue", "violet", "green", "amber", "red"),
@@ -747,21 +781,47 @@ class Core:
             self._setting("collapsed_folders", [c for c in self.settings()["collapsed_folders"] if c != id])
         return {"ok": True}
 
-    def feeds(self, playlists=False):
+    def _feed_stats(self):
+        stats = {
+            r["feed_id"]: r
+            for r in self.rows(
+                """SELECT feed_id,
+                   count(*) total,
+                   coalesce(sum(read=0),0) unread,
+                   coalesce(sum(starred=1),0) starred
+                   FROM articles WHERE deleted=0 AND upcoming=0 GROUP BY feed_id"""
+            )
+        }
+        partial = {
+            r["feed_id"]: r["n"]
+            for r in self.rows(
+                """SELECT feed_id, count(*) n FROM articles
+                   WHERE deleted=0 AND upcoming=0
+                   AND (tags LIKE '%paywall%' OR tags LIKE '%archive-preview%')
+                   AND EXISTS(SELECT 1 FROM json_each(tags) WHERE value IN ('paywall','archive-preview'))
+                   GROUP BY feed_id"""
+            )
+        }
+        return stats, partial
+
+    def feeds(self, playlists=False, *, _stats=None, _partial=None):
         # The reading list and saved playlists are not subscriptions: they have
         # their own views instead.
+        if _stats is None or _partial is None:
+            _stats, _partial = self._feed_stats()
         feeds = self.rows(
-            """SELECT f.*,count(CASE WHEN a.read=0 AND a.deleted=0 AND a.upcoming=0 THEN 1 END) unread,
-          count(CASE WHEN a.deleted=0 AND a.upcoming=0 THEN 1 END) total,
-          count(CASE WHEN a.deleted=0 AND a.upcoming=0 AND (EXISTS(SELECT 1 FROM json_each(a.tags) WHERE value IN ('paywall','archive-preview'))) THEN 1 END) partial_items FROM feeds f
-          LEFT JOIN articles a ON a.feed_id=f.id WHERE f.deleted=0 AND f.id!=? AND (f.folder_id=?)=?
-          GROUP BY f.id ORDER BY f.title COLLATE NOCASE""",
+            """SELECT * FROM feeds WHERE deleted=0 AND id!=? AND (folder_id=?)=?
+               ORDER BY title COLLATE NOCASE""",
             (READING_LIST, YOUTUBE, int(playlists)),
         )
         # One classification for the whole app: the library filter, the sidebar
         # dot and the feed list all read this instead of judging a feed again.
         stale = now(days=-STALE_DAYS)
         for f in feeds:
+            st = _stats.get(f["id"])
+            f["unread"] = st["unread"] if st else 0
+            f["total"] = st["total"] if st else 0
+            f["partial_items"] = _partial.get(f["id"], 0)
             f["health"] = (
                 "error"
                 if f["error"]
@@ -779,35 +839,64 @@ class Core:
         return feeds
 
     def overview(self):
-        feeds = self.feeds()
+        stats, partial = self._feed_stats()
+        feeds = self.feeds(_stats=stats, _partial=partial)
+        playlists = self.feeds(playlists=True, _stats=stats, _partial=partial)
         folders = self.folders()
+        # Compute folder descendants in memory instead of N+1 recursive CTEs.
+        children = {}
         for f in folders:
-            scope = self.descendants(f["id"])
-            f["unread"] = sum(feed["unread"] for feed in feeds if feed["folder_id"] in scope)
-        counts = self.one(
-            f"""SELECT coalesce(sum(f.id!=? AND f.folder_id!=?),0) total,
-          coalesce(sum(a.read=0 AND f.id!=? AND f.folder_id!=?),0) unread,
-          coalesce(sum(a.starred=1),0) starred,
-          coalesce(sum(a.read=0 AND json_extract(f.options,'$.bookmarked')=1),0) bookmarks,
-          coalesce(sum(a.read=0 AND f.id=?),0) reading,
-          coalesce(sum(a.read=0 AND f.folder_id=?),0) youtube
-          {ARTICLES} WHERE a.deleted=0 AND a.upcoming=0 AND f.deleted=0""",
-            (READING_LIST, YOUTUBE) * 3,
+            children.setdefault(f["parent_id"], []).append(f["id"])
+
+        def tree(root_id):
+            seen, stack = set(), [root_id]
+            while stack:
+                cur = stack.pop()
+                if cur not in seen:
+                    seen.add(cur)
+                    stack.extend(children.get(cur, ()))
+            return seen
+
+        unread_by_folder = {}
+        for feed in feeds:
+            unread_by_folder[feed["folder_id"]] = unread_by_folder.get(feed["folder_id"], 0) + feed["unread"]
+        for f in folders:
+            f["unread"] = sum(unread_by_folder.get(fid, 0) for fid in tree(f["id"]))
+        reading_st = stats.get(READING_LIST)
+        counts = dict(
+            total=sum(feed["total"] for feed in feeds),
+            unread=sum(feed["unread"] for feed in feeds),
+            starred=sum(st["starred"] for fid, st in stats.items() if fid == READING_LIST)
+            + sum(stats[f["id"]]["starred"] for f in feeds if f["id"] in stats)
+            + sum(stats[p["id"]]["starred"] for p in playlists if p["id"] in stats),
+            bookmarks=sum(feed["unread"] for feed in feeds if feed["options"].get("bookmarked")),
+            reading=reading_st["unread"] if reading_st else 0,
+            youtube=sum(p["unread"] for p in playlists),
         )
         # The videos and podcasts pages count apart from All articles.
-        for kind, ids in self.section_folders().items():
+        for kind in SECTIONS:
+            ids = {fid for f in folders if f.get("kind") == kind for fid in tree(f["id"])}
             on_page = [feed for feed in feeds if feed["folder_id"] in ids]
             counts[kind] = sum(feed["unread"] for feed in on_page)
             counts["unread"] -= counts[kind]
             counts["total"] -= sum(feed["total"] for feed in on_page)
+        # Strip bulky internal cursor arrays (visited, pending) from backfill summaries.
+        backfills = self.rows("SELECT * FROM jobs WHERE kind='backfill' ORDER BY created DESC")
+        for b in backfills:
+            if isinstance(b.get("result"), dict):
+                b["result"] = {
+                    k: v
+                    for k, v in b["result"].items()
+                    if k not in ("visited", "pending", "seen_posts", "page_batches")
+                }
         return dict(
             feeds=feeds,
-            playlists=self.feeds(playlists=True),
+            playlists=playlists,
             folders=folders,
             counts=counts,
             settings=self.settings(),
             jobs=self.rows("SELECT * FROM jobs ORDER BY created DESC LIMIT 30"),
-            backfills=self.rows("SELECT * FROM jobs WHERE kind='backfill' ORDER BY created DESC"),
+            backfills=backfills,
             downloads=self.rows("SELECT * FROM jobs WHERE kind='download' ORDER BY created DESC"),
             queue=self.queue(),
             undo=self.rows("SELECT id,label FROM undo ORDER BY created DESC LIMIT 1"),
@@ -1102,6 +1191,7 @@ class Core:
         limit=100,
         deduplicate=True,
         titles_only=False,
+        include_excerpt=True,
     ):
         where, args = self._where(
             view=view,
@@ -1111,20 +1201,37 @@ class Core:
             tag=tag,
             titles_only=titles_only,
         )
+        source = ARTICLES
+        if view == "history":
+            # Drive History from the indexed events table instead of scanning all articles.
+            where = where.replace(
+                " AND EXISTS(SELECT 1 FROM events e WHERE e.article_id=a.id AND e.kind='open')", ""
+            )
+            source = (
+                "FROM (SELECT article_id, max(created) opened_at FROM events WHERE kind='open' GROUP BY article_id) he "
+                "JOIN articles a ON a.id=he.article_id JOIN feeds f ON f.id=a.feed_id"
+            )
         if deduplicate and view not in ("starred", "reading", "youtube"):
-            # A suppressed story must have an earlier surviving match. Evaluate
-            # visibility at read time so delete, purge, undo and old backups all
-            # work without rewriting user state or maintaining duplicate flags.
+            # A suppressed story must have an earlier surviving match. Fast path checks
+            # the recorded duplicate_of primary key in O(1); if that original was deleted,
+            # cannot hide others (the reading list, a saved video) or the row predates
+            # duplicate_of, fall back to a bounded 7-day scan.
             # A saved video is never hidden behind a channel's copy of it.
-            where += """ AND (a.duplicate=0 OR f.folder_id='youtube' OR NOT EXISTS(
-                SELECT 1 FROM articles b JOIN feeds bf ON bf.id=b.feed_id
-                WHERE b.deleted=0 AND bf.deleted=0 AND b.feed_id!=a.feed_id AND b.feed_id!='chrome'
-                AND bf.folder_id!='youtube'
-                AND (b.added<a.added OR (b.added=a.added AND b.id<a.id))
-                AND title_similarity(a.title,b.title)>=94))"""
+            where += """ AND (a.duplicate=0 OR f.folder_id='youtube' OR (
+                (a.duplicate_of IS NULL OR NOT EXISTS(
+                    SELECT 1 FROM articles b JOIN feeds bf ON bf.id=b.feed_id
+                    WHERE b.id=a.duplicate_of AND b.deleted=0 AND bf.deleted=0
+                    AND b.feed_id!='chrome' AND bf.folder_id!='youtube'))
+                AND NOT EXISTS(
+                    SELECT 1 FROM articles b JOIN feeds bf ON bf.id=b.feed_id
+                    WHERE b.deleted=0 AND bf.deleted=0 AND b.feed_id!=a.feed_id AND b.feed_id!='chrome'
+                    AND bf.folder_id!='youtube'
+                    AND b.added>=datetime(a.added,'-7 days')
+                    AND (b.added<a.added OR (b.added=a.added AND b.id<a.id))
+                    AND title_similarity(a.title,b.title)>=94)))"""
         newest, oldest = ("DESC", "ASC") if sort != "oldest" else ("ASC", "DESC")
         if view == "history":
-            order = "(SELECT max(e.created) FROM events e WHERE e.article_id=a.id AND e.kind='open') DESC"
+            order = "he.opened_at DESC"
         elif view == "youtube" or (feed_id or "").startswith(PLAYLIST):
             # A playlist lists what was saved last first, not what was uploaded
             # last; one sync's arrivals keep YouTube's own order.
@@ -1134,19 +1241,18 @@ class Core:
             order = "a.published " + newest
         # Hiding read articles shortens the page, not the place: the heading
         # still counts everything in it.
-        counts = self.one(
-            f"SELECT count(*) n, coalesce(sum(a.read=0),0) unread {ARTICLES} WHERE {where}", args
-        )
+        counts = self.one(f"SELECT count(*) n, coalesce(sum(a.read=0),0) unread {source} WHERE {where}", args)
         shown = counts["unread"] if unread else counts["n"]
         if unread:
             where += " AND a.read=0"
+        excerpt_col = "substr(a.text,1,190) excerpt" if include_excerpt else "'' excerpt"
         items = self.rows(
             f"""SELECT a.id,a.feed_id,a.title,a.url,a.author,a.published,a.read,a.starred,
-          a.read_at,a.words,a.tags,a.duplicate,substr(a.text,1,190) excerpt,f.title feed_title,f.folder_id,
+          a.read_at,a.words,a.tags,a.duplicate,{excerpt_col},f.title feed_title,f.folder_id,
           CASE WHEN f.folder_id='youtube' THEN a.meta END meta,a.duration,
           EXISTS(SELECT 1 FROM json_each(a.enclosures) e WHERE json_extract(e.value,'$.type') LIKE 'audio/%'
             OR {AUDIO_LINK}) audio
-          {ARTICLES} WHERE {where} ORDER BY {order},a.id LIMIT ? OFFSET ?""",
+          {source} WHERE {where} ORDER BY {order},a.id LIMIT ? OFFSET ?""",
             [*args, max(1, min(int(limit), 300)), max(0, int(offset))],
         )
         for a in items:
@@ -1162,9 +1268,8 @@ class Core:
         a["source_url"] = a["url"]
         a["url"] = a["url"] or a["feed_url"]
         a.pop("feed_url")
-        a["body"] = sanitize(a["body"], a["url"])
         a["reading_minutes"] = max(1, math.ceil(a["words"] / 230))
-        a["embed"] = embed_url(a["url"], self.settings()["invidious"])
+        a["embed"] = embed_url(a["url"], self.settings()["invidious"]) if is_youtube(a["url"]) else None
         a["downloads"] = self.rows(
             "SELECT id,status,error,json_extract(payload,'$.url') url FROM jobs WHERE kind='download' AND json_extract(payload,'$.article_id')=? ORDER BY created DESC",
             (id,),
@@ -1201,6 +1306,7 @@ class Core:
             return {"ok": True}
         undo = None
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             articles = [
                 dict(self.db.execute("SELECT * FROM articles WHERE id=?", (id,)).fetchone() or {})
                 for id in ids
@@ -1309,7 +1415,7 @@ class Core:
             )
         )
         if action == "rewrite":
-            problem = replacement_error(compiled[0], value)
+            problem = replacement_error(compiled, value)
             if problem:
                 raise ValueError(problem)
         if action == "tag" and not value.strip():
@@ -1361,7 +1467,7 @@ class Core:
                 problems.append({"line": number, "pattern": line, "slow": True})
         problem = None
         if action == "rewrite" and lines and not problems:
-            problem = replacement_error(compile_rule(pattern, is_regex)[0], value)
+            problem = replacement_error(compile_rule(pattern, is_regex), value)
         if action == "tag" and not (value or "").strip():
             problem = "A tag rule needs a tag."
         return {"lines": len(lines), "errors": problems, "value_error": problem}
@@ -1422,6 +1528,8 @@ class Core:
                 # article: the other rules still have work to do here.
                 slow.append(rule["id"])
                 continue
+            except regex.error:
+                continue
             matched.append(rule["id"])
             if rule["action"] == "rewrite":
                 if body == a["body"]:
@@ -1444,14 +1552,13 @@ class Core:
         return changed, fired, matched, slow
 
     def apply_rules(self, a, matchers=None):
-        """Ingest path: run the rules, then re-derive the stored body and text.
-
-        The sanitize belongs to freshly fetched publisher HTML, not to the rules,
-        which is why the stored-article pass below can skip it when no body changed.
-        """
-        self.apply_matchers(a, self.matchers() if matchers is None else matchers)
-        a["body"] = sanitize(a["body"], a["url"])
-        a["text"] = plain(a["body"])
+        """Ingest path: run the rules, and re-sanitize/re-derive text only if a rewrite changed body."""
+        changed, _, _, _ = self.apply_matchers(a, self.matchers() if matchers is None else matchers)
+        if "body" in changed:
+            a["body"] = sanitize(a["body"], a["url"])
+            a["text"] = plain(a["body"])
+        elif not a.get("text") and a.get("body"):
+            a["text"] = plain(a["body"])
         a["words"] = len(a["text"].split()) + len(a.get("transcript", "").split())
         return a
 
@@ -1460,11 +1567,20 @@ class Core:
 
     def ingest_new(self, *args, **kwargs):
         """Ingest an entry and say whether it was a new article, not an update."""
-        # Serialize lookup + content/rule updates with interactive state edits.
-        # No network requests happen while this short write transaction is held.
+        # Do CPU-heavy HTML sanitization and plain-text extraction before acquiring
+        # the SQLite write lock, so concurrent API writes do not wait on BeautifulSoup.
+        url = kwargs.get("url") if "url" in kwargs else (args[3] if len(args) > 3 else "")
+        body = kwargs.get("body") if "body" in kwargs else (args[4] if len(args) > 4 else "")
+        title = kwargs.get("title") if "title" in kwargs else (args[2] if len(args) > 2 else "")
+        clean = clean_url(url) if urlsplit(url).scheme in ("http", "https") else ""
+        if body and not looks_like_html(body):
+            body = text_html(body)
+        sanitized = sanitize(body, clean)
+        text = plain(sanitized)
+        digest = fingerprint(title, text)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            return self._ingest(*args, **kwargs)
+            return self._ingest(*args, _prepared=(clean, sanitized, text, digest), **kwargs)
 
     def _ingest(
         self,
@@ -1480,15 +1596,20 @@ class Core:
         tags=None,
         read=False,
         duration=0,
+        _prepared=None,
     ):
         # Publisher links reach window.open and <a href>; keep only web URLs.
-        url = clean_url(url) if urlsplit(url).scheme in ("http", "https") else ""
+        if _prepared is not None:
+            url, body, text, digest = _prepared
+        else:
+            url = clean_url(url) if urlsplit(url).scheme in ("http", "https") else ""
+            if body and not looks_like_html(body):  # e.g. a YouTube description, from any source
+                body = text_html(body)
+            body = sanitize(body, url)
+            text = plain(body)
+            digest = fingerprint(title, text)
         if enclosures is not None:
             enclosures = [e for e in enclosures if urlsplit(e.get("href") or "").scheme in ("http", "https")]
-        if body and not looks_like_html(body):  # e.g. a YouTube description, from any source
-            body = text_html(body)
-        body = sanitize(body, url)
-        digest = fingerprint(title, plain(body))
         guid = guid or url or digest
         if self.rows("SELECT 1 FROM tombstones WHERE feed_id=? AND guid=?", (feed_id, guid)):
             return None, False
@@ -1531,6 +1652,7 @@ class Core:
                 a.update(title=title or a["title"], author=author or a["author"], fingerprint=digest)
                 if not a["extracted"]:
                     a["body"] = body
+                    a["text"] = text
                 a = self.apply_rules(a, [] if feed_id.startswith(PLAYLIST) else None)
             if a != previous:
                 self._write_article(
@@ -1552,7 +1674,7 @@ class Core:
             published=not_future(published) or now(),
             added=now(),
             body=body,
-            text=plain(body),
+            text=text,
             transcript=transcript,
             enclosures=enclosures or [],
             tags=tags or [],
@@ -1560,6 +1682,7 @@ class Core:
             starred=0,
             deleted=0,
             duplicate=0,
+            duplicate_of=None,
             read_at=None,
             words=0,
             fingerprint=digest,
@@ -1570,15 +1693,20 @@ class Core:
         )
         if len(title) >= 20:
             recent = self.rows(
-                "SELECT title,feed_id FROM articles WHERE published>? AND deleted=0 ORDER BY published DESC LIMIT 1000",
+                "SELECT id,title,feed_id FROM articles WHERE deleted=0 AND upcoming=0 AND published>? ORDER BY published DESC LIMIT 1000",
                 (now(days=-7),),
             )
-            a["duplicate"] = int(
-                any(
-                    x["feed_id"] != feed_id and ratio(title.casefold(), x["title"].casefold()) >= 94
+            match = next(
+                (
+                    x["id"]
                     for x in recent
-                )
+                    if x["feed_id"] != feed_id and ratio(title.casefold(), x["title"].casefold()) >= 94
+                ),
+                None,
             )
+            if match:
+                a["duplicate"] = 1
+                a["duplicate_of"] = match
         a = self.apply_rules(a, [] if feed_id.startswith(PLAYLIST) else None)
         self.db.execute(
             "INSERT INTO articles (" + ",".join(a) + ") VALUES (" + ",".join("?" for _ in a) + ")",
@@ -1929,7 +2057,10 @@ class Core:
                     a["tags"] = sorted(set(a["tags"] + ["short"]))
             else:
                 a.update(
-                    body=result["body"], url=result["url"], transcript=result["transcript"] or a["transcript"]
+                    body=result["body"],
+                    text=plain(result["body"]),
+                    url=result["url"],
+                    transcript=result["transcript"] or a["transcript"],
                 )
                 if result["paywall"]:
                     a["tags"] = sorted(set(a["tags"] + ["paywall"]))
@@ -2164,7 +2295,7 @@ class Core:
         try:
             state = self.backfill(**job["payload"], state=state)
             state["attempts"] = 0
-            state["not_before"] = self._archive_pause(job).isoformat()
+            state["not_before"] = self._archive_pause(job | {"result": state}).isoformat()
             status = "queued" if state["next_url"] or state["pending"] else "done"
             error = None
         except Exception as exc:
@@ -2239,6 +2370,7 @@ class Core:
             self.db.execute("VACUUM")
         else:
             self.db.execute("PRAGMA incremental_vacuum").fetchall()
+        self.db.execute("PRAGMA optimize")
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         return {"freed": before - self.root.joinpath("app.sqlite").stat().st_size}
 
@@ -2281,55 +2413,67 @@ class Core:
         )
         return len(doomed)
 
-    def tick(self, refreshes=True, slots=None):
+    def tick(self, refreshes=True, slots=None, schedule=True):
         """Schedule due work and run one job.
 
         The worker's main thread passes refreshes=False and leaves feeds to its
         refresh threads, which pass refreshes="only" and share one HostSlots.
         """
-        if refreshes != "only":
+        if refreshes != "only" and schedule:
             self.schedule()
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            # Keeping feeds current comes first: after a large import thousands of
-            # extractions are queued, and new posts must not wait behind them.
-            # Archive pages are throttled to one a minute per site, so they cannot
-            # starve the extraction backlog, and a hundred blogs queued together
-            # still advance side by side instead of taking turns at one a minute.
-            hosts = self._archive_hosts()
-            job = None
-            for candidate in self.rows(
-                """
-                SELECT j.*,f.url feed_url FROM jobs j
-                LEFT JOIN feeds f ON f.id=json_extract(j.payload,'$.feed_id') AND f.deleted=0
-                WHERE status='queued' AND coalesce(json_extract(result,'$.not_before'),'')<=?
-                AND (kind!='backfill' OR f.id IS NOT NULL)
-                AND CASE WHEN kind='refresh' THEN ? ELSE ? END
-                ORDER BY CASE kind WHEN 'extract' THEN 3 - 4*coalesce(json_extract(result,'$.asked'),0) WHEN 'video' THEN 3 WHEN 'download' THEN 2 WHEN 'backfill' THEN 1
-                  WHEN 'refresh' THEN -coalesce(json_extract(payload,'$.manual'),0) ELSE 0 END,
-                  updated,created
-            """,
-                (now(), bool(refreshes), refreshes != "only"),
-            ):
-                if (
-                    candidate["kind"] == "backfill"
-                    and archives.host(candidate["result"], candidate["feed_url"]) in hosts
-                ):
-                    continue
-                site = urlsplit(candidate["feed_url"] or "").hostname
-                if candidate["kind"] == "refresh" and slots and not slots.take(site):
-                    continue
-                job = candidate
-                break
-            if job is None:
-                return False
-            self.db.execute("UPDATE jobs SET status='running',updated=? WHERE id=?", (now(), job["id"]))
-            if job["kind"] == "backfill":
-                self._pace_host(job, self._archive_pause(job).isoformat())
+        # Cheap read-only pre-check so idle worker threads never take BEGIN IMMEDIATE.
+        if not self.db.execute(
+            """SELECT 1 FROM jobs
+               WHERE status='queued' AND coalesce(json_extract(result,'$.not_before'),'')<=?
+               AND CASE WHEN kind='refresh' THEN ? ELSE ? END
+               LIMIT 1""",
+            (now(), bool(refreshes), refreshes != "only"),
+        ).fetchone():
+            return False
+        taken = False  # Whether this job holds a slot, released however it ends.
         try:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                # Keeping feeds current comes first: after a large import thousands of
+                # extractions are queued, and new posts must not wait behind them.
+                # Archive pages are throttled to one a minute per site, so they cannot
+                # starve the extraction backlog, and a hundred blogs queued together
+                # still advance side by side instead of taking turns at one a minute.
+                hosts = self._archive_hosts()
+                job = None
+                for candidate in self.rows(
+                    """
+                    SELECT j.*,f.url feed_url FROM jobs j
+                    LEFT JOIN feeds f ON f.id=json_extract(j.payload,'$.feed_id') AND f.deleted=0
+                    WHERE status='queued' AND coalesce(json_extract(result,'$.not_before'),'')<=?
+                    AND (kind!='backfill' OR f.id IS NOT NULL)
+                    AND CASE WHEN kind='refresh' THEN ? ELSE ? END
+                    ORDER BY CASE kind WHEN 'extract' THEN 3 - 4*coalesce(json_extract(result,'$.asked'),0) WHEN 'video' THEN 3 WHEN 'download' THEN 2 WHEN 'backfill' THEN 1
+                      WHEN 'refresh' THEN -coalesce(json_extract(payload,'$.manual'),0) ELSE 0 END,
+                      updated,created
+                """,
+                    (now(), bool(refreshes), refreshes != "only"),
+                ):
+                    if (
+                        candidate["kind"] == "backfill"
+                        and archives.host(candidate["result"], candidate["feed_url"]) in hosts
+                    ):
+                        continue
+                    site = urlsplit(candidate["feed_url"] or "").hostname
+                    if candidate["kind"] == "refresh" and slots:
+                        if not slots.take(site):
+                            continue
+                        taken = True
+                    job = candidate
+                    break
+                if job is None:
+                    return False
+                self.db.execute("UPDATE jobs SET status='running',updated=? WHERE id=?", (now(), job["id"]))
+                if job["kind"] == "backfill":
+                    self._pace_host(job, self._archive_pause(job).isoformat())
             return self._run(job)
         finally:
-            if job["kind"] == "refresh" and slots:
+            if taken:
                 slots.release(urlsplit(job["feed_url"] or "").hostname)
 
     def schedule(self):
@@ -2360,6 +2504,7 @@ class Core:
         if self.root not in Core.captions_retried:
             Core.captions_retried.add(self.root)
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 for v in self.rows(
                     f"""SELECT DISTINCT json_extract(a.meta,'$.video_id') video_id {ARTICLES}
                     WHERE f.folder_id=? AND f.deleted=0 AND a.deleted=0 AND a.transcript=''
@@ -2564,7 +2709,7 @@ class Core:
         }
         whole = compile_whole(draft)
         if draft["action"] == "rewrite":
-            problem = replacement_error(whole[1][0], draft["value"])
+            problem = replacement_error(whole[1], draft["value"])
             if problem:
                 raise ValueError(problem)
         return self.scan_rules([whole], write=False)
@@ -2731,6 +2876,9 @@ class Core:
                     for row in data[table]:
                         if not set(row) <= valid:  # Older backups may lack newer columns.
                             raise ValueError(f"Invalid {table} row.")
+                        if table == "articles" and row.get("body"):
+                            # Bodies are cleaned when stored, not when read: a backup's too.
+                            row = dict(row, body=sanitize(row["body"], row.get("url") or ""))
                         self.db.execute(
                             f"INSERT OR REPLACE INTO {table} ("
                             + ",".join(row)
@@ -2781,7 +2929,7 @@ class Core:
             days=self.rows(
                 "SELECT substr(created,1,10) day,count(*) opens FROM events WHERE kind='open' GROUP BY day ORDER BY day DESC LIMIT 30"
             ),
-            feeds=self.rows("""SELECT f.title,count(a.id) total,coalesce(sum(a.read),0) read,
+            feeds=self.rows("""SELECT f.id,f.title,count(a.id) total,coalesce(sum(a.read),0) read,
               coalesce(sum(a.starred),0) saved FROM feeds f LEFT JOIN articles a ON a.feed_id=f.id AND a.deleted=0
               WHERE f.deleted=0 GROUP BY f.id ORDER BY read DESC"""),
             archive=self.archive_size(),
@@ -2792,7 +2940,10 @@ class Core:
         thumbnails, downloaded episodes and the weekly feed-list backups."""
 
         def files(pattern, name=""):
-            return [p for p in (self.root / name).glob(pattern) if p.is_file()]
+            target = self.root / name
+            if pattern == "*":
+                return [Path(e.path) for e in os.scandir(target) if e.is_file()] if target.is_dir() else []
+            return [p for p in target.glob(pattern) if p.is_file()]
 
         def count(found, word):
             return f"{len(found)} {word}{'' if len(found) == 1 else 's'}"
@@ -2859,26 +3010,32 @@ class Core:
                     if not id:
                         continue  # Deleted here for good.
                     new += added
-                    stored = self.rows("SELECT id,meta FROM articles WHERE id=?", (id,))
-                a = stored[0]
-                meta = dict(a["meta"], video_id=v["id"], position=position)
-                meta.setdefault("saved", stamp)
-                if "checked" not in meta and not v.get("unavailable"):
-                    with self.db:
+                with self.db:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    stored = self.rows(
+                        "SELECT id,meta FROM articles WHERE feed_id=? AND guid=? AND deleted=0",
+                        (feed_id, guid),
+                    )
+                    if not stored:
+                        continue
+                    a = stored[0]
+                    meta = dict(a["meta"], video_id=v["id"], position=position)
+                    meta.setdefault("saved", stamp)
+                    if "checked" not in meta and not v.get("unavailable"):
                         self._enqueue("video", {"video_id": v["id"]})
-                meta.pop("left_playlist", None)
-                if v.get("unavailable"):
-                    meta.setdefault("unavailable", stamp)
-                else:
-                    meta.pop("unavailable", None)
-                if meta != a["meta"]:
-                    with self.db:
+                    meta.pop("left_playlist", None)
+                    if v.get("unavailable"):
+                        meta.setdefault("unavailable", stamp)
+                    else:
+                        meta.pop("unavailable", None)
+                    if meta != a["meta"]:
                         self.db.execute("UPDATE articles SET meta=? WHERE id=?", (json.dumps(meta), a["id"]))
             # The whole playlist was sent, so a video missing from it has left it.
             # (One the extension could read only part of says nothing about that.)
             if p.get("partial"):
                 continue
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 for a in self.rows(
                     "SELECT id,guid,meta FROM articles WHERE feed_id=? AND deleted=0", (feed_id,)
                 ):
@@ -3002,6 +3159,13 @@ class Core:
             # is resent every minute.
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
+                if self.rows(
+                    "SELECT 1 FROM articles a JOIN chrome_state c ON c.url=a.guid"
+                    " WHERE a.id=? AND a.deleted=1",
+                    (id,),
+                ):
+                    remove.append(url)
+                    continue
                 # Added back to Chrome after it was removed there.
                 self.db.execute("UPDATE articles SET deleted=0 WHERE id=?", (id,))
                 a = self.one(
@@ -3031,6 +3195,7 @@ class Core:
         # The extension sends the whole list, so what is gone was removed in Chrome.
         kept = [e["url"] for e in entries]
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             gone = self.rows(
                 "SELECT id,guid FROM articles WHERE feed_id=? AND guid NOT IN (SELECT value FROM json_each(?))",
                 (feed_id, json.dumps(kept)),

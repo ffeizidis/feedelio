@@ -1,4 +1,10 @@
-import React, { useEffect, useRef, useState, useDeferredValue } from "react";
+import React, {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useDeferredValue,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
   QueryClient,
@@ -59,7 +65,6 @@ import {
 } from "lucide-react";
 import "./style.css";
 import "@fontsource/italianno/latin-400.css";
-import "@fontsource-variable/newsreader/wght.css";
 import {
   ResizeHandle,
   Switch,
@@ -78,7 +83,9 @@ import {
 } from "./redesign.jsx";
 
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
+  defaultOptions: {
+    queries: { retry: 1, refetchOnWindowFocus: false, staleTime: 5000 },
+  },
 });
 // A CSP change needs a new document. Preserve the reading position for that
 // one reload, without persisting article bodies or credentials in the browser.
@@ -242,12 +249,15 @@ const ago = (value) => {
   if (minutes < 525600) return `${Math.floor(minutes / 43800)}mn`;
   return `${Math.floor(minutes / 525600)}y`;
 };
-const fullDate = (value) =>
-  new Date(value).toLocaleDateString(undefined, {
-    month: "long",
-    day: "numeric",
-    year: "numeric",
-  });
+const dateFmt = new Intl.DateTimeFormat(undefined, {
+  month: "long",
+  day: "numeric",
+  year: "numeric",
+});
+const fullDate = (value) => {
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? "" : dateFmt.format(d);
+};
 // A tooltip over a title that already fits is noise, so the attribute is
 // attached on hover, when the browser can say whether the pane cut it off.
 const fullOnHover = (e) => {
@@ -434,7 +444,9 @@ function ReadStar({ item, run, labels }) {
         className="read-toggle"
         aria-label={item.read ? labels.unread : labels.read}
         onClick={() =>
-          run("change_articles", { ids: [item.id], read: !item.read })
+          run("change_articles", { ids: [item.id], read: !item.read }, null, {
+            invalidate: [["overview"], ["articles"]],
+          })
         }
       >
         <span className={"read-circle " + (item.read ? "is-read" : "")} />
@@ -444,7 +456,12 @@ function ReadStar({ item, run, labels }) {
         aria-label={item.starred ? labels.unstar : labels.star}
         aria-pressed={!!item.starred}
         onClick={() =>
-          run("change_articles", { ids: [item.id], starred: !item.starred })
+          run(
+            "change_articles",
+            { ids: [item.id], starred: !item.starred },
+            null,
+            { invalidate: [["overview"], ["articles"]] },
+          )
         }
       >
         ★
@@ -727,8 +744,18 @@ function App() {
     unread: !!settings.hide_read,
     deduplicate: settings.deduplicate !== false,
     titles_only: titlesOnly,
+    include_excerpt:
+      (settings.list_display || "title") === "preview" || !!deferredQ,
     offset,
   };
+  useEffect(() => {
+    if (settings.font === "newsreader")
+      import("@fontsource-variable/newsreader/wght.css");
+  }, [settings.font]);
+  const feedsById = useMemo(
+    () => new Map((data?.feeds || []).map((f) => [f.id, f])),
+    [data?.feeds],
+  );
   const articles = useQuery({
     queryKey: ["articles", params],
     queryFn: () => api("articles?" + new URLSearchParams(params)),
@@ -739,9 +766,9 @@ function App() {
     queryKey: ["article", selected],
     queryFn: () => api("articles/" + selected),
     enabled: !!selected,
-    // Text on its way from the page arrives within seconds of the fetch.
-    refetchInterval: (query) =>
-      query.state.data?.extracting && !query.state.data.body ? 2000 : 10000,
+    staleTime: 5 * 60_000,
+    // Poll only while full-text extraction is still in flight.
+    refetchInterval: (query) => (query.state.data?.extracting ? 2000 : false),
   });
   // An article opened before its text was fetched goes to the front of the
   // queue: a Reading List import can leave a thousand pages waiting.
@@ -840,7 +867,18 @@ function App() {
   const run = (...args) => act(...args).catch(() => {});
   const pref = (key, value) => {
     if (key === "hide_read") navigation.current.key = null;
-    return run("save_settings", { values: { [key]: value } });
+    const affectsList = ["hide_read", "sort", "deduplicate"].includes(key);
+    return run("save_settings", { values: { [key]: value } }, null, {
+      invalidate: affectsList ? [["overview"], ["articles"]] : [["overview"]],
+    });
+  };
+  const prefetchArticle = (id) => {
+    if (!id) return;
+    cache.prefetchQuery({
+      queryKey: ["article", id],
+      queryFn: () => api("articles/" + id),
+      staleTime: 5 * 60_000,
+    });
   };
   function open(item, navigating = false) {
     if (!navigating) {
@@ -850,11 +888,16 @@ function App() {
         index: visibleItems.findIndex((x) => x.id === item.id),
       };
     }
+    const trail = navigation.current;
+    prefetchArticle(trail.items[trail.index + 1]?.id);
+    prefetchArticle(trail.items[trail.index - 1]?.id);
     setSelected(item.id);
     setFocused(item.id);
     setLoadImages(false);
     setVideoStart(null);
-    run("change_articles", { ids: [item.id], opened: true });
+    run("change_articles", { ids: [item.id], opened: true }, null, {
+      invalidate: view === "history" ? [["articles"]] : [],
+    });
   }
   function navigate(delta) {
     // Keep this reading session's displayed order after opened items disappear
@@ -1035,8 +1078,9 @@ function App() {
         setListWidth(width);
         pref("list_width", width);
       } else if (e.key === "n" || e.key === "p") {
-        // Next and previous stay among the feeds the pane lists.
-        const feeds = data.feeds.filter(inPane);
+        // Next and previous stay among the feeds (or playlists) the pane lists.
+        const feeds =
+          view === "youtube" ? data.playlists || [] : data.feeds.filter(inPane);
         const index = feeds.findIndex((f) => f.id === scope.feed_id);
         const feed =
           feeds[
@@ -1045,7 +1089,10 @@ function App() {
               Math.min(feeds.length - 1, index + (e.key === "n" ? 1 : -1)),
             )
           ];
-        if (feed) stream(paneView, { feed_id: feed.id });
+        if (feed)
+          stream(view === "youtube" ? "youtube" : paneView, {
+            feed_id: feed.id,
+          });
       } else if (e.key === "o" && a) openExternal(a.url);
       else if (e.key === "r") run(...refreshJob(scope.feed_id));
       else if (e.key === "a") setModal("subscribe");
@@ -1706,7 +1753,7 @@ function App() {
                 key={item.id}
                 className={
                   "article-row " +
-                  feedClass(data.feeds.find((f) => f.id === item.feed_id)) +
+                  feedClass(feedsById.get(item.feed_id)) +
                   " " +
                   (selected === item.id ? "selected " : "") +
                   (focused === item.id ? "focused " : "") +
@@ -1757,7 +1804,10 @@ function App() {
                 )}
                 <button
                   className="row-title"
-                  onMouseEnter={fullOnHover}
+                  onMouseEnter={(e) => {
+                    fullOnHover(e);
+                    prefetchArticle(item.id);
+                  }}
                   onClick={() => openTitle(item)}
                   // Middle click opens the original in a new tab, like a link.
                   {...middleClick(item.url)}
@@ -1958,6 +2008,7 @@ function App() {
                           }
                           allow="autoplay; fullscreen; picture-in-picture"
                           allowFullScreen
+                          loading="lazy"
                           referrerPolicy="strict-origin-when-cross-origin"
                         />
                       </div>
@@ -2245,27 +2296,31 @@ function Favicon({ feed, enabled }) {
     <span className="favicon-letter">{feed.title[0]?.toUpperCase()}</span>
   );
 }
-function SafeArticle({ body, images }) {
-  const sanitized = DOMPurify.sanitize(body, {
-    FORBID_TAGS: [
-      "iframe",
-      "form",
-      "input",
-      "style",
-      "script",
-      "object",
-      "embed",
-      "svg",
-      "video",
-      "audio",
-      ...(!images ? ["img"] : []),
-    ],
-    FORBID_ATTR: ["style", "srcset"],
-  });
+const SafeArticle = React.memo(function SafeArticle({ body, images }) {
+  const sanitized = useMemo(
+    () =>
+      DOMPurify.sanitize(body, {
+        FORBID_TAGS: [
+          "iframe",
+          "form",
+          "input",
+          "style",
+          "script",
+          "object",
+          "embed",
+          "svg",
+          "video",
+          "audio",
+          ...(!images ? ["img"] : []),
+        ],
+        FORBID_ATTR: ["style", "srcset"],
+      }),
+    [body, images],
+  );
   return (
     <div className="prose" dangerouslySetInnerHTML={{ __html: sanitized }} />
   );
-}
+});
 
 function Subscribe({ data, act, onClose }) {
   const [chosen, setChosen] = useState("");
@@ -2500,20 +2555,19 @@ function Library({
 }) {
   const [tab, setTab] = useState(initial),
     [ids, setIds] = useState([]),
-    [edit, setEdit] = useState(
-      () => data.feeds.find((f) => f.id === initialFeed) || null,
-    ),
+    [editId, setEditId] = useState(initialFeed || null),
     [status, setStatus] = useState("all"),
     [sort, setSort] = useState({ key: "title", dir: 1 }),
     [fromList, setFromList] = useState(false),
     { error, setError, submit } = useSubmit();
+  const edit = data.feeds.find((f) => f.id === editId) || null;
   const [folderSheet, setFolderSheet] = useState(null);
   // A feed opened from the list is a layer, so Back returns to the list; one
   // opened from the stream heading is not, so Back leaves the library.
-  useLayer(layers, "feed", !!edit && fromList, () => setEdit(null));
+  useLayer(layers, "feed", !!edit && fromList, () => setEditId(null));
   const openFeed = (f) => {
     setFromList(true);
-    setEdit(f);
+    setEditId(f.id);
   };
   const folderName = (f) =>
     f.folder_id === "inbox"
@@ -2602,7 +2656,7 @@ function Library({
                 className={tab === id ? "active" : ""}
                 onClick={() => {
                   setTab(id);
-                  setEdit(null);
+                  setEditId(null);
                   setError("");
                 }}
               >
@@ -2650,7 +2704,7 @@ function Library({
                   feed={edit}
                   data={data}
                   act={act}
-                  onBack={() => setEdit(null)}
+                  onBack={() => setEditId(null)}
                 />
               ) : (
                 <>
@@ -2987,7 +3041,7 @@ function Library({
                   <h3>Where your attention goes</h3>
                   <div className="habit-table">
                     {stats.data.feeds.map((f) => (
-                      <div key={f.title}>
+                      <div key={f.id}>
                         <span>{f.title}</span>
                         <meter
                           min="0"

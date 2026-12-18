@@ -11,3 +11,8 @@ __pycache__
 .pytest_cache
 .ruff_cache
 .env
+.coverage
+frontend
+src
+e2e
+audit

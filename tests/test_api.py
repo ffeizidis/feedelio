@@ -44,7 +44,7 @@ def test_local_extension_and_rebinding_guard(core):
 
 def test_explicit_no_login_docker_mode(core, monkeypatch):
     monkeypatch.setenv("FEEDELIO_NO_AUTH", "1")
-    monkeypatch.setenv("FEEDELIO_TOKEN", "old-token-is-ignored")
+    monkeypatch.delenv("FEEDELIO_TOKEN", raising=False)
     with TestClient(app, base_url="http://localhost:8000", client=("172.17.0.1", 40000)) as client:
         assert client.get("/api/overview").status_code == 200
         assert (
@@ -66,6 +66,64 @@ def test_explicit_no_login_docker_mode(core, monkeypatch):
                 headers={"Origin": "https://evil.example"},
             ).status_code
             == 403
+        )
+
+
+def test_token_precedence_extension_csrf_chunked_limit_and_thumb_cache(core, monkeypatch):
+    # F1: FEEDELIO_TOKEN always takes precedence over FEEDELIO_NO_AUTH=1.
+    monkeypatch.setenv("FEEDELIO_NO_AUTH", "1")
+    monkeypatch.setenv("FEEDELIO_TOKEN", "strong-secret")
+    with TestClient(app, base_url="http://localhost:8000", client=("172.17.0.1", 40000)) as client:
+        assert client.get("/api/overview").status_code == 401
+        monkeypatch.setenv("FEEDELIO_SECURE_COOKIE", "1")
+        secure_login = client.post("/api/login", json={"payload": {"token": "strong-secret"}})
+        assert secure_login.status_code == 200
+        assert "secure" in secure_login.headers.get("set-cookie", "").lower()
+        monkeypatch.delenv("FEEDELIO_SECURE_COOKIE", raising=False)
+        assert client.post("/api/login", json={"payload": {"token": "strong-secret"}}).status_code == 200
+        # F3: Cookie auth does not satisfy chrome-extension:// CSRF exemption; Bearer does.
+        assert (
+            client.post(
+                "/api/actions/chrome_sync",
+                json={"payload": {"entries": []}},
+                headers={"Origin": "chrome-extension://untrusted-ext"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/actions/chrome_sync",
+                json={"payload": {"entries": []}},
+                headers={
+                    "Origin": "chrome-extension://feedelio-ext",
+                    "Authorization": "Bearer strong-secret",
+                },
+            ).status_code
+            == 200
+        )
+        # F8: Thumbnail Cache-Control is preserved instead of overwritten to no-store.
+        thumb = core.thumbnail_path("dQw4w9WgXcQ")
+        thumb.parent.mkdir(parents=True, exist_ok=True)
+        thumb.write_bytes(b"\xff\xd8\xff\xd9")
+        resp = client.get("/api/thumbs/dQw4w9WgXcQ")
+        assert resp.status_code == 200
+        assert resp.headers.get("cache-control") == "private, max-age=604800"
+        # F4: Chunked body (no Content-Length) still enforces FEEDELIO_MAX_IMPORT_MB.
+        monkeypatch.setenv("FEEDELIO_MAX_IMPORT_MB", "0")
+
+        def body_chunks():
+            yield b'{"payload":{"entries":[]}}'
+
+        assert (
+            client.post(
+                "/api/actions/chrome_sync",
+                content=body_chunks(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": "http://localhost:8000",
+                },
+            ).status_code
+            == 413
         )
 
 

@@ -176,7 +176,7 @@ def substack_page(data, url, offset):
                 title=post.get("title") or "(Untitled)",
                 published=post.get("post_date"),
                 summary=post.get("description") or "",
-                tags=["paywall"] if post.get("audience") in ("only_paid", "only founding") else [],
+                tags=["paywall"] if post.get("audience") in ("only_paid", "only_founding") else [],
             )
         )
     return pending, archive_url(url, offset + len(posts)) if posts else None

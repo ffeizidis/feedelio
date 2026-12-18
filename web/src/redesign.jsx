@@ -37,6 +37,7 @@ export function ResizeHandle({
   onSave,
 }) {
   const drag = useRef(null);
+  const frame = useRef(0);
   const clamp = (n) => Math.round(Math.max(min, Math.min(max, n)));
   return (
     <div
@@ -55,14 +56,28 @@ export function ResizeHandle({
         e.preventDefault();
       }}
       onPointerMove={(e) => {
-        if (drag.current !== null) onChange(clamp(e.clientX - start));
+        if (drag.current === null) return;
+        const next = clamp(e.clientX - start);
+        if (frame.current) cancelAnimationFrame(frame.current);
+        frame.current = requestAnimationFrame(() => {
+          frame.current = 0;
+          onChange(next);
+        });
       }}
       onPointerUp={(e) => {
         if (drag.current === null) return;
+        if (frame.current) {
+          cancelAnimationFrame(frame.current);
+          frame.current = 0;
+        }
         drag.current = null;
         onSave(clamp(e.clientX - start));
       }}
       onPointerCancel={() => {
+        if (frame.current) {
+          cancelAnimationFrame(frame.current);
+          frame.current = 0;
+        }
         if (drag.current !== null) onChange(drag.current);
         drag.current = null;
       }}
@@ -1086,6 +1101,7 @@ export function RuleSheet({
       busy ||
       !form.pattern.trim() ||
       broken.length > 0 ||
+      !!check?.value_error ||
       form.conditions.some((c) => !c.pattern.trim());
   // A count belongs to the rule it was counted for, so editing retires it.
   useEffect(() => {

@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -27,7 +28,54 @@ def session_token(token):
 
 
 def access_token():
-    return "" if os.getenv("FEEDELIO_NO_AUTH") == "1" else os.getenv("FEEDELIO_TOKEN", "")
+    return os.getenv("FEEDELIO_TOKEN", "")
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class MaxBodySizeMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        max_bytes = int(os.getenv("FEEDELIO_MAX_IMPORT_MB", "2048")) * 1024 * 1024
+        seen = 0
+        too_large = False
+        started = False
+
+        async def limited_receive():
+            nonlocal seen, too_large
+            message = await receive()
+            if message.get("type") == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > max_bytes:
+                    too_large = True
+                    raise _BodyTooLarge()
+            return message
+
+        async def tracked_send(message):
+            nonlocal started
+            if too_large:
+                return
+            if message.get("type") == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLarge:
+            pass
+        if too_large and not started:
+            response = JSONResponse({"detail": "Request too large."}, status_code=413)
+            await response(scope, receive, send)
+
+
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
+app.add_middleware(MaxBodySizeMiddleware)
 
 
 @app.middleware("http")
@@ -36,9 +84,9 @@ async def protect(request: Request, call_next):
     path = request.url.path
     protected = path.startswith("/api/") and path not in ("/api/login", "/api/health")
     bearer = request.headers.get("authorization", "").removeprefix("Bearer ")
-    authenticated = bool(token) and (
-        hmac.compare_digest(bearer, token)
-        or hmac.compare_digest(request.cookies.get("feedelio_session", ""), session_token(token))
+    bearer_authenticated = bool(token) and hmac.compare_digest(bearer, token)
+    authenticated = bearer_authenticated or (
+        bool(token) and hmac.compare_digest(request.cookies.get("feedelio_session", ""), session_token(token))
     )
     local_host = request.url.hostname in ("localhost", "127.0.0.1", "::1")
     try:
@@ -59,7 +107,7 @@ async def protect(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin and urlsplit(origin).netloc != request.headers.get("host"):
             extension = origin.startswith("chrome-extension://") and (
-                authenticated or not token and local_host
+                bearer_authenticated or (not token and local_access)
             )
             if not extension:
                 return JSONResponse({"detail": "Cross-origin requests are disabled."}, status_code=403)
@@ -82,7 +130,7 @@ async def protect(request: Request, call_next):
         f"frame-src {frames}; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     )
     if path.startswith("/api/"):
-        response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
@@ -113,7 +161,7 @@ def login(command: Command, request: Request):
         "feedelio_session",
         session_token(token),
         httponly=True,
-        secure=request.url.scheme == "https",
+        secure=request.url.scheme == "https" or os.getenv("FEEDELIO_SECURE_COOKIE") == "1",
         samesite="strict",
         max_age=60 * 60 * 24 * 30,
     )
@@ -139,6 +187,7 @@ def articles(
     limit: int = 100,
     deduplicate: bool = True,
     titles_only: bool = False,
+    include_excerpt: bool = True,
 ):
     with Core() as core:
         return core.articles(**locals_without_core(locals()))
@@ -236,11 +285,18 @@ class SinglePage(StaticFiles):
 
     async def get_response(self, path, scope):
         try:
-            return await super().get_response(path, scope)
+            response = await super().get_response(path, scope)
+            if path.startswith("assets/"):
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif path in ("", "index.html"):
+                response.headers["Cache-Control"] = "no-cache"
+            return response
         except StarletteHTTPException as error:
             if error.status_code != 404 or "." in path.rsplit("/", 1)[-1]:
                 raise
-            return await super().get_response("index.html", scope)
+            response = await super().get_response("index.html", scope)
+            response.headers["Cache-Control"] = "no-cache"
+            return response
 
 
 static = Path(os.getenv("FEEDELIO_STATIC", "web/dist"))

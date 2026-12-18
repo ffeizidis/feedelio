@@ -324,3 +324,83 @@ def test_malformed_caption_metadata_does_not_discard_body(monkeypatch, metadata)
     monkeypatch.setattr("feedelio.core.content.fetch", lambda *a: (html.encode(), url, {}))
     result = extract(url, {"selector": "article"})
     assert "Usable body" in result["body"] and result["transcript"] == ""
+
+
+def test_multiline_and_bad_escape_rewrite_rules_rejected(core):
+    import pytest
+
+    # F2: Multi-line rewrite referencing a group missing on line 2 must be rejected.
+    with pytest.raises(ValueError, match="group 1"):
+        core.save_rule("Multi", "body", "(foo)\nbar", "rewrite", r"\1")
+    assert core.validate_rule("(foo)\nbar", True, "rewrite", r"\1", "body")["value_error"]
+    with pytest.raises(ValueError, match="group 1"):
+        core.preview_rules(
+            {"field": "body", "pattern": "(foo)\nbar", "action": "rewrite", "value": r"\1", "is_regex": True}
+        )
+    # Trailing backslash / invalid escape must also be rejected.
+    with pytest.raises(ValueError, match="Invalid replacement"):
+        core.save_rule("BadEscape", "body", "baz", "rewrite", "\\")
+    assert core.validate_rule("baz", True, "rewrite", "\\", "body")["value_error"]
+
+
+def test_substack_only_founding_paywall_tag():
+    import json
+
+    from feedelio.core.backfill import substack_page
+
+    pending, _ = substack_page(
+        json.dumps([{"id": 1, "canonical_url": "https://a.substack.com/p/x", "audience": "only_founding"}]),
+        "https://a.substack.com/feed",
+        0,
+    )
+    assert pending[0]["tags"] == ["paywall"]
+
+
+def test_save_settings_rejects_bool_for_numeric_fields(core):
+    import pytest
+
+    with pytest.raises(ValueError, match="retention_days"):
+        core.save_settings({"retention_days": True})
+
+
+def test_locked_storage_holds_lock_across_generator_iteration(core):
+    import threading
+
+    from reader._storage._sql_utils import Query
+
+    from feedelio.core import READER_LOCK
+
+    observed = []
+
+    def probe_lock():
+        other = threading.Thread(target=lambda: observed.append(READER_LOCK.acquire(blocking=False)))
+        other.start()
+        other.join()
+        return Query().SELECT("1"), {}
+
+    with core.reader() as reader:
+        gen = reader._storage.paginated_query(probe_lock, limit=1, row_factory=lambda row: row[0])
+        assert list(gen) == [1]
+    assert observed == [False]
+    assert READER_LOCK.acquire(blocking=False)
+    READER_LOCK.release()
+
+
+def test_host_slots_released_if_tick_fails_before_run(core, monkeypatch):
+    import pytest
+
+    from feedelio.core import HostSlots
+
+    feed_id = core.subscribe("https://example.com/feed.xml")["id"]
+    slots = HostSlots(limit=1)
+    orig_run = core._run
+
+    def boom(job):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(core, "_run", boom)
+    with pytest.raises(RuntimeError, match="boom"):
+        core.tick(refreshes="only", slots=slots)
+    assert slots.busy.get("example.com", 0) == 0
+    monkeypatch.setattr(core, "_run", orig_run)
+    assert feed_id

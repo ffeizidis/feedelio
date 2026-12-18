@@ -13,4 +13,7 @@ docker volume inspect "$old" >/dev/null 2>&1 || exit 0
 docker volume inspect "$new" >/dev/null 2>&1 && exit 0
 echo "Copying $old into $new; $old is left in place."
 docker volume create "$new" >/dev/null
-docker run --rm --user 0 --entrypoint cp -v "$old":/from:ro -v "$new":/to "$image" -a /from/. /to/
+if ! docker run --rm --user 0 --entrypoint cp -v "$old":/from:ro -v "$new":/to "$image" -a /from/. /to/; then
+  docker volume rm "$new" >/dev/null 2>&1 || true
+  exit 1
+fi

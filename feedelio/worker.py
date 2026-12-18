@@ -4,6 +4,7 @@ import fcntl
 import logging
 import signal
 import threading
+import time
 
 from feedelio.core import Core, HostSlots, now
 
@@ -14,9 +15,14 @@ REFRESH_THREADS = 8
 def loop(stop, **tick):
     """Run jobs until stopped, each thread over its own database connection."""
     with Core() as core:
+        last_schedule = 0.0
         while not stop.is_set():
             try:
-                worked = core.tick(**tick)
+                now_mono = time.monotonic()
+                run_schedule = tick.get("refreshes") != "only" and (now_mono - last_schedule >= 30.0)
+                if run_schedule:
+                    last_schedule = now_mono
+                worked = core.tick(schedule=run_schedule, **tick)
                 stop.wait(0.1 if worked else (2 if tick.get("refreshes") == "only" else 10))
             except Exception:
                 logging.exception("Worker tick failed")
@@ -47,8 +53,9 @@ def main():
         for thread in threads:
             thread.start()
         loop(stop, refreshes=False)
+        deadline = time.monotonic() + 35
         for thread in threads:
-            thread.join(60)
+            thread.join(max(0, deadline - time.monotonic()))
 
 
 if __name__ == "__main__":

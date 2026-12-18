@@ -123,7 +123,7 @@ def fetch(url: str, options=None, max_bytes=8_000_000):
             if origin(url) != credential_origin:
                 headers.pop("Cookie", None)
             with client.stream("GET", url, headers=headers) as response:
-                if response.status_code in (301, 302, 303, 307, 308):
+                if response.is_redirect:
                     url = urljoin(url, response.headers["location"])
                     continue
                 response.raise_for_status()
@@ -376,13 +376,21 @@ def probe_video(url, options=None):
         response = client.head(f"{YOUTUBE}/shorts/{id}", headers=headers)
         if response.status_code == 200:
             video.update(short=True, url=f"https://www.youtube.com/shorts/{id}")
-        page = client.get(f"{YOUTUBE}/watch?v={id}", headers=headers)
-        if page.status_code == 429 or page.status_code >= 500:
-            page.raise_for_status()  # Worth a retry later, unlike a private or removed video.
-        if page.status_code == 200:
-            video.update(watch_page_details(page.text[:4_000_000]))
-        elif page.status_code in (404, 410):
-            video["status"] = "ERROR"
+        with client.stream("GET", f"{YOUTUBE}/watch?v={id}", headers=headers) as page:
+            if page.status_code == 429 or page.status_code >= 500:
+                page.raise_for_status()  # Worth a retry later, unlike a private or removed video.
+            if page.status_code == 200:
+                chunks, size = [], 0
+                for chunk in page.iter_bytes():
+                    take = chunk[: 4_000_000 - size]
+                    if take:
+                        chunks.append(take)
+                        size += len(take)
+                    if size >= 4_000_000:
+                        break
+                video.update(watch_page_details(b"".join(chunks).decode("utf-8", "replace")))
+            elif page.status_code in (404, 410):
+                video["status"] = "ERROR"
     return video
 
 
@@ -433,17 +441,19 @@ def video_captions(id, api_key, options=None):
     The caption links on a watch page now need a token only YouTube's own
     player makes, and come back empty; the ones its Android app is given do not.
     """
+    headers = request_headers({k: v for k, v in (options or {}).items() if k != "cookie"})
     with http_client(options, timeout=30) as client:
-        response = client.post(
+        with client.stream(
+            "POST",
             f"{YOUTUBE}/youtubei/v1/player?key={api_key}",
             json={
                 "context": {"client": {"clientName": "ANDROID", "clientVersion": "20.10.38"}},
                 "videoId": id,
             },
-            headers=request_headers(options),
-        )
-        response.raise_for_status()
-        player = response.json()
+            headers=headers,
+        ) as response:
+            response.raise_for_status()
+            player = json.loads(b"".join(bounded(response.iter_bytes(), 8_000_000)))
         tracks = ((player.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get(
             "captionTracks"
         ) or []
@@ -452,7 +462,10 @@ def video_captions(id, api_key, options=None):
             return ""
         url = tracks[0]["baseUrl"].replace("&fmt=srv3", "")
         safe_url(url)
-        return caption_text(client.get(url, headers=request_headers(options)).text)
+        with client.stream("GET", url, headers=headers) as captions:
+            captions.raise_for_status()
+            xml = b"".join(bounded(captions.iter_bytes(), 8_000_000)).decode("utf-8", "replace")
+        return caption_text(xml)
 
 
 def caption_text(xml):

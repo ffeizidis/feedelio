@@ -179,3 +179,41 @@ def test_csp_only_adds_the_configured_local_http_origin(core):
 def test_local_frame_origin_rejects_broad_or_injected_http_sources(url):
     with pytest.raises(ValueError):
         local_frame_origin(url)
+
+
+def test_a_story_is_never_hidden_behind_its_reading_list_or_playlist_copy(core, site):
+    core.chrome_sync(
+        [
+            {
+                "url": site[0] + "/saved",
+                "title": "The same syndicated story",
+                "hasBeenRead": False,
+                "lastUpdateTime": 1,
+            }
+        ]
+    )
+    core.youtube_sync(
+        [
+            {
+                "id": "WL",
+                "title": "Watch later",
+                "videos": [{"id": "video000001", "title": "Another syndicated story"}],
+            }
+        ]
+    )
+    feed = core.subscribe(site[0] + "/feed")["id"]
+    ids = [
+        core.ingest(feed, "1", "The same syndicated story", site[0] + "/story-1"),
+        core.ingest(feed, "2", "Another syndicated story", site[0] + "/story-2"),
+    ]
+    assert [a["id"] for a in core.articles()["items"]] == ids[::-1]
+
+
+def test_a_library_wide_refresh_gives_back_its_worker_slot(core):
+    from feedelio.core import HostSlots
+
+    slots = HostSlots(limit=1)
+    for _ in range(2):
+        core.enqueue("refresh", {})
+        assert core.tick(refreshes="only", slots=slots, schedule=False)
+    assert slots.busy.get(None, 0) == 0

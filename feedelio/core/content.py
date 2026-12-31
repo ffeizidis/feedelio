@@ -202,9 +202,11 @@ class Gated(ValueError):
     """The article's link led to a sign-in or subscription page instead of the article."""
 
 
-# A path segment that names a sign-in or subscription page, such as /upgrade or /user/login.
+# A last path segment that names a sign-in or subscription page, such as /upgrade or
+# /user/login; a parent directory such as /membership/posts/ names no page.
 GATE = regex.compile(
-    r"(?:^|/)(?:log-?in|sign-?in|sign-?up|subscribe|subscriptions?|upgrade|register|paywall|membership)(?:[/.]|$)",
+    r"(?:^|/)(?:log-?in|sign-?in|sign-?up|subscribe|subscriptions?|upgrade|register|paywall|membership)"
+    r"(?:\.\w+)?/?$",
     regex.IGNORECASE,
 )
 

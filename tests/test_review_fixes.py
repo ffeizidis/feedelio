@@ -440,6 +440,8 @@ def test_a_post_that_redirects_to_a_paywall_keeps_its_feed_teaser(core, site):
         ("http://x.test/posts/a", "https://www.x.test/posts/a", False),
         ("https://x.test/?p=12", "https://x.test/2026/12/how-to-upgrade-your-bike", False),
         ("https://x.test/login", "https://x.test/login/", False),
+        ("https://x.test/membership/posts/locked", "https://x.test/login", True),
+        ("https://x.test/?p=12", "https://x.test/membership/posts/public", False),
     ],
 )
 def test_only_a_redirect_to_a_sign_in_or_subscription_page_counts_as_a_paywall(asked, landed, gated):

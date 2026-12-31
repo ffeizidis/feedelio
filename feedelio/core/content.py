@@ -198,9 +198,23 @@ def fingerprint(title, text):
     return hashlib.sha256((title.strip().lower() + "\n" + text.strip()).encode()).hexdigest()
 
 
+class Gated(ValueError):
+    """The article's link led to a sign-in or subscription page instead of the article."""
+
+
+# A path segment that names a sign-in or subscription page, such as /upgrade or /user/login.
+GATE = regex.compile(
+    r"(?:^|/)(?:log-?in|sign-?in|sign-?up|subscribe|subscriptions?|upgrade|register|paywall|membership)(?:[/.]|$)",
+    regex.IGNORECASE,
+)
+
+
 def extract(url, options=None, *, document=None, transcripts=True):
     options = {"cookie_origin": url} | (options or {})
     data, document_url, _ = document if document is not None else fetch(url, options)
+    landed = urlsplit(document_url).path
+    if landed != urlsplit(url).path and GATE.search(landed) and not GATE.search(urlsplit(url).path):
+        raise Gated("The article redirected to a sign-in or subscription page.")
     soup = BeautifulSoup(data, "html.parser")
     canonical = soup.select_one('link[rel~="canonical"][href]')
     final = clean_url(urljoin(document_url, canonical["href"])) if canonical else clean_url(document_url)

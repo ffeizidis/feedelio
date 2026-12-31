@@ -404,3 +404,52 @@ def test_host_slots_released_if_tick_fails_before_run(core, monkeypatch):
     assert slots.busy.get("example.com", 0) == 0
     monkeypatch.setattr(core, "_run", orig_run)
     assert feed_id
+
+
+def test_a_post_that_redirects_to_a_paywall_keeps_its_feed_teaser(core, site):
+    base, routes, _ = site
+    routes["/posts/locked"] = (302, {"Location": "/upgrade"}, "")
+    routes["/upgrade"] = (
+        200,
+        {"Content-Type": "text/html"},
+        "<html><head><title>Upgrade</title></head><body><article><h1>Unlock Content</h1>"
+        "<p>For a yearly subscription you can access locked content. " * 5 + "</p></article></body></html>",
+    )
+    feed = core.subscribe(base + "/rss")["id"]
+    article = core.ingest(
+        feed,
+        "locked",
+        "Locked post",
+        base + "/posts/locked",
+        "<p>The rest of this is for paying members.</p>",
+    )
+    core.extract_article(article)
+    saved = core.article(article)
+    assert "paying members" in saved["body"] and "Unlock" not in saved["body"]
+    assert saved["url"] == base + "/posts/locked"
+    assert "paywall" in saved["tags"]
+    assert saved["extracted"]
+
+
+@pytest.mark.parametrize(
+    ("asked", "landed", "gated"),
+    [
+        ("https://x.test/posts/a", "https://x.test/upgrade", True),
+        ("https://x.test/blog/a", "https://x.test/us/user/login?next=/blog/a", True),
+        ("https://x.test/p/a", "https://x.test/subscribe/", True),
+        ("http://x.test/posts/a", "https://www.x.test/posts/a", False),
+        ("https://x.test/?p=12", "https://x.test/2026/12/how-to-upgrade-your-bike", False),
+        ("https://x.test/login", "https://x.test/login/", False),
+    ],
+)
+def test_only_a_redirect_to_a_sign_in_or_subscription_page_counts_as_a_paywall(asked, landed, gated):
+    page = (
+        b"<html><body><article>"
+        + b"<p>Enough words to make an article body here.</p>" * 5
+        + b"</article></body></html>"
+    )
+    if gated:
+        with pytest.raises(ValueError, match="sign-in or subscription"):
+            extract(asked, document=(page, landed, {}), transcripts=False)
+    else:
+        assert extract(asked, document=(page, landed, {}), transcripts=False)["body"]

@@ -42,6 +42,7 @@ from reader.discover import from_http_response
 from . import backfill as archives
 from . import vimeo
 from .content import (
+    Gated,
     UnresolvedHost,
     bounded,
     caption_text,
@@ -2046,7 +2047,12 @@ class Core:
             raise ValueError("This article has no source page URL to extract.")
         f = self.one("SELECT * FROM feeds WHERE id=?", (a["feed_id"],))
         video = probe_video(a["url"], request_options(f)) if video_id(a["url"]) else None
-        result = None if video else extract(a["url"], request_options(f))
+        try:
+            result = None if video else extract(a["url"], request_options(f))
+        except Gated:
+            # Members-only posts often redirect to an upgrade or login page: the
+            # feed's teaser and the post's own link beat that page's text.
+            result = dict(paywall=True)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             waiting = (
@@ -2083,15 +2089,15 @@ class Core:
                 a["upcoming"] = upcoming
                 if video["short"]:
                     a["tags"] = sorted(set(a["tags"] + ["short"]))
-            else:
+            elif "body" in result:
                 a.update(
                     body=result["body"],
                     text=plain(result["body"]),
                     url=result["url"],
                     transcript=result["transcript"] or a["transcript"],
                 )
-                if result["paywall"]:
-                    a["tags"] = sorted(set(a["tags"] + ["paywall"]))
+            if result and result["paywall"]:
+                a["tags"] = sorted(set(a["tags"] + ["paywall"]))
             a = self.apply_rules(a)
             a["extracted"] = 1
             self._write_article(
@@ -2218,8 +2224,8 @@ class Core:
                 if document is None:
                     raise ValueError("Article is no longer available.")
                 article = extract(post["url"], options, document=document, transcripts=False)
-            except ValueError:
-                article = dict(body=text_html(post["summary"]), transcript="", paywall=False)
+            except ValueError as exc:
+                article = dict(body=text_html(post["summary"]), transcript="", paywall=isinstance(exc, Gated))
                 preview = True
                 state["previews"] = state.get("previews", 0) + 1
             id = self.ingest(

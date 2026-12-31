@@ -6,6 +6,7 @@ import re
 import socket
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -93,7 +94,9 @@ def test_desktop_reading_workflow(core, site, web_server):
         expect(page.locator(".article-kicker")).to_contain_text("The Sunday Journal·January 1, 2020")
         expect(
             page.locator(".article-row", has_text="A sixty-second essay").locator(".row-date")
-        ).to_have_text("6y")
+        ).to_have_text(
+            f"{(datetime.now(timezone.utc) - datetime(2020, 1, 1, tzinfo=timezone.utc)).days * 1440 // 525600}y"
+        )
         expect(page.locator(".video-box iframe")).to_have_attribute(  # No click-to-load step.
             "src", "https://www.youtube-nocookie.com/embed/abcdefghijk"
         )

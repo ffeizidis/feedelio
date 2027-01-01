@@ -963,7 +963,7 @@ dialog::backdrop {
   text-decoration: underline;
 }
 /* Title with its counts beside it, wrapping below rather than squeezing the
-   title; the stream's icon controls in a row underneath, on the right. */
+   title; the stream's icon controls in a row underneath, on the left. */
 .list-title-row {
   display: flex;
   flex-wrap: wrap;
@@ -984,9 +984,11 @@ dialog::backdrop {
   margin-top: var(--space-2);
   margin-bottom: var(--space-2);
   display: flex;
-  justify-content: flex-end;
 }
+/* Pull the first icon back by its button padding so it lines up with the
+   title's left edge. */
 .stream-controls {
+  margin-left: calc((20px - var(--control-lg)) / 2);
   display: flex;
   align-items: center;
   gap: var(--space-2);

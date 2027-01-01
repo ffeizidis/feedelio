@@ -928,7 +928,10 @@ dialog::backdrop {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Block, not the buttons' inline-flex, so a long title ends in an ellipsis
+   instead of being centred and cut at both ends. */
 .heading-link {
+  display: block;
   font: inherit;
   letter-spacing: inherit;
   color: inherit;
@@ -959,25 +962,22 @@ dialog::backdrop {
   background: none;
   text-decoration: underline;
 }
-/* Title with its counts beside it; the stream's icon controls in a row
-   underneath, on the right. */
-/* When the title and counts do not fit side by side, the counts wrap below
-   rather than squeezing the title. */
+/* Title with its counts beside it, wrapping below rather than squeezing the
+   title; the stream's icon controls in a row underneath, on the right. */
 .list-title-row {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   column-gap: var(--space-3);
-  min-width: 0;
+  row-gap: var(--space-1);
 }
-.list-title-row > h1,
-.list-title-row > .search-prompt {
+.list-title-row > h1 {
   min-width: 0;
   max-width: 100%;
-  flex: 0 1 auto;
 }
 .list-title-row > .search-prompt {
   flex: 1 1 auto;
+  min-width: 0;
 }
 .stream-meta {
   margin-top: var(--space-2);

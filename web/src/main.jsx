@@ -991,6 +991,16 @@ function App() {
     queryFn: () => api("articles?" + new URLSearchParams(params)),
     enabled: !!data,
     refetchInterval: 10000,
+    // Switching list display only adds or drops excerpts: keep the rows on
+    // screen instead of flashing the loader and remounting every row.
+    placeholderData: (prev, prevQuery) => {
+      const before = prevQuery?.queryKey[1];
+      if (!before) return undefined;
+      const same = Object.keys({ ...before, ...params }).every(
+        (k) => k === "include_excerpt" || before[k] === params[k],
+      );
+      return same ? prev : undefined;
+    },
   });
   const article = useQuery({
     queryKey: ["article", selected],
@@ -1895,48 +1905,48 @@ function App() {
           />
         )}
         <div className="list-heading">
-          {searchOpen ? (
-            <div className="search-prompt">
-              <span>/</span>
-              <input
-                ref={searchRef}
-                aria-label="Search articles"
-                placeholder="Search articles"
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-              />
-              <button
+          <div className="list-title-row">
+            {searchOpen ? (
+              <div className="search-prompt">
+                <span>/</span>
+                <input
+                  ref={searchRef}
+                  aria-label="Search articles"
+                  placeholder="Search articles"
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                />
+                <button
+                  onClick={() => {
+                    setSearchOpen(false);
+                    setQ("");
+                  }}
+                >
+                  esc to close
+                </button>
+              </div>
+            ) : activeFeed ? (
+              <HeadingLink
+                title="Feed settings"
+                label={"Manage feed: " + activeFeed.title}
+                onClick={() => openFeedSettings(activeFeed.id)}
+              >
+                {heading}
+              </HeadingLink>
+            ) : scope.folder_id && !searchOpen ? (
+              <HeadingLink
+                title="Folder settings"
+                label={"Manage folder: " + heading}
                 onClick={() => {
-                  setSearchOpen(false);
-                  setQ("");
+                  setManageFolder(scope.folder_id);
+                  setModal("folders");
                 }}
               >
-                esc to close
-              </button>
-            </div>
-          ) : activeFeed ? (
-            <HeadingLink
-              title="Feed settings"
-              label={"Manage feed: " + activeFeed.title}
-              onClick={() => openFeedSettings(activeFeed.id)}
-            >
-              {heading}
-            </HeadingLink>
-          ) : scope.folder_id && !searchOpen ? (
-            <HeadingLink
-              title="Folder settings"
-              label={"Manage folder: " + heading}
-              onClick={() => {
-                setManageFolder(scope.folder_id);
-                setModal("folders");
-              }}
-            >
-              {heading}
-            </HeadingLink>
-          ) : (
-            <h1>{heading}</h1>
-          )}
-          <div className="stream-meta">
+                {heading}
+              </HeadingLink>
+            ) : (
+              <h1>{heading}</h1>
+            )}
             <span className="stream-counts">
               <button
                 type="button"
@@ -1961,47 +1971,13 @@ function App() {
                 {(articles.data?.unread || 0).toLocaleString()} unread
               </button>
             </span>
+          </div>
+          <div className="stream-meta">
             <div className="stream-controls">
-              {isPlaylist(scope.feed_id) && (
-                <IconButton
-                  icon={Trash2}
-                  label={"Stop keeping the playlist " + heading}
-                  onClick={() => {
-                    if (
-                      confirm(
-                        `Stop keeping “${heading}”? Its videos leave Feedelio and later syncs skip it. You can undo this change.`,
-                      )
-                    ) {
-                      run("bulk_feeds", {
-                        ids: [scope.feed_id],
-                        action: "delete",
-                      });
-                      stream("youtube");
-                    }
-                  }}
-                />
-              )}
-              {view !== "reading" && view !== "youtube" && (
-                <UpdateNow
-                  data={data}
-                  act={run}
-                  feedId={scope.feed_id}
-                  checked={activeFeed?.checked}
-                />
-              )}
               <IconButton
-                icon={ArrowUpDown}
-                label={
-                  settings.sort === "oldest" ? "Oldest first" : "Newest first"
-                }
-                title={
-                  settings.sort === "oldest"
-                    ? "Oldest first · click for newest first"
-                    : "Newest first · click for oldest first"
-                }
-                onClick={() =>
-                  pref("sort", settings.sort === "oldest" ? "newest" : "oldest")
-                }
+                icon={CheckCheck}
+                label="Mark this stream as read"
+                onClick={markAll}
               />
               {activeFeed && (
                 <IconButton
@@ -2034,10 +2010,46 @@ function App() {
                 />
               )}
               <IconButton
-                icon={CheckCheck}
-                label="Mark this stream as read"
-                onClick={markAll}
+                icon={ArrowUpDown}
+                label={
+                  settings.sort === "oldest" ? "Oldest first" : "Newest first"
+                }
+                title={
+                  settings.sort === "oldest"
+                    ? "Oldest first · click for newest first"
+                    : "Newest first · click for oldest first"
+                }
+                onClick={() =>
+                  pref("sort", settings.sort === "oldest" ? "newest" : "oldest")
+                }
               />
+              {view !== "reading" && view !== "youtube" && (
+                <UpdateNow
+                  data={data}
+                  act={run}
+                  feedId={scope.feed_id}
+                  checked={activeFeed?.checked}
+                />
+              )}
+              {isPlaylist(scope.feed_id) && (
+                <IconButton
+                  icon={Trash2}
+                  label={"Stop keeping the playlist " + heading}
+                  onClick={() => {
+                    if (
+                      confirm(
+                        `Stop keeping “${heading}”? Its videos leave Feedelio and later syncs skip it. You can undo this change.`,
+                      )
+                    ) {
+                      run("bulk_feeds", {
+                        ids: [scope.feed_id],
+                        action: "delete",
+                      });
+                      stream("youtube");
+                    }
+                  }}
+                />
+              )}
             </div>
           </div>
           {archive && !searchOpen && (

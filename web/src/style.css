@@ -959,23 +959,42 @@ dialog::backdrop {
   background: none;
   text-decoration: underline;
 }
-/* Counts on the left; the stream's icon controls pushed to the right. */
+/* Title with its counts beside it; the stream's icon controls in a row
+   underneath, on the right. */
+/* When the title and counts do not fit side by side, the counts wrap below
+   rather than squeezing the title. */
+.list-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: var(--space-3);
+  min-width: 0;
+}
+.list-title-row > h1,
+.list-title-row > .search-prompt {
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+.list-title-row > .search-prompt {
+  flex: 1 1 auto;
+}
 .stream-meta {
-  margin-top: var(--space-3);
+  margin-top: var(--space-2);
   margin-bottom: var(--space-2);
+  display: flex;
+  justify-content: flex-end;
+}
+.stream-controls {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  min-height: var(--control-lg);
-  color: var(--muted);
-  font-size: var(--text-md);
-}
-.stream-meta {
-  flex-wrap: wrap;
-  row-gap: var(--space-1);
 }
 .stream-counts {
+  flex-shrink: 0;
   white-space: nowrap;
+  color: var(--muted);
+  font-size: var(--text-md);
 }
 /* The counts double as the filter: the pressed one is the list shown. */
 .stream-counts button {
@@ -1006,12 +1025,6 @@ dialog::backdrop {
   color: var(--muted);
   opacity: 0.7;
   cursor: default;
-}
-.stream-controls {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin-left: auto;
 }
 .stream-meta .icon-button {
   width: var(--control-lg);

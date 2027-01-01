@@ -1941,8 +1941,8 @@ function App() {
               <button
                 type="button"
                 aria-pressed={!settings.hide_read}
-                title="Show all articles"
-                onClick={() => pref("hide_read", false)}
+                title={searchOpen ? "Show all results" : "Show all articles"}
+                onClick={() => settings.hide_read && pref("hide_read", false)}
               >
                 {all.toLocaleString()}{" "}
                 {searchOpen ? "results" : all === 1 ? "article" : "articles"}
@@ -1951,8 +1951,12 @@ function App() {
               <button
                 type="button"
                 aria-pressed={!!settings.hide_read}
-                title="Show only unread articles"
-                onClick={() => pref("hide_read", true)}
+                title={
+                  searchOpen
+                    ? "Show only unread results"
+                    : "Show only unread articles"
+                }
+                onClick={() => !settings.hide_read && pref("hide_read", true)}
               >
                 {(articles.data?.unread || 0).toLocaleString()} unread
               </button>
@@ -1987,7 +1991,14 @@ function App() {
               )}
               <IconButton
                 icon={ArrowUpDown}
-                label={settings.sort === "oldest" ? "Oldest first" : "Newest first"}
+                label={
+                  settings.sort === "oldest" ? "Oldest first" : "Newest first"
+                }
+                title={
+                  settings.sort === "oldest"
+                    ? "Oldest first · click for newest first"
+                    : "Newest first · click for oldest first"
+                }
                 onClick={() =>
                   pref("sort", settings.sort === "oldest" ? "newest" : "oldest")
                 }

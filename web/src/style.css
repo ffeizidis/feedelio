@@ -988,11 +988,22 @@ dialog::backdrop {
   color: var(--ink);
   text-decoration: underline;
 }
+/* Colour and underline, not weight, so switching does not shift the row. */
+.stream-counts button[aria-pressed="false"] {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
 .stream-counts button[aria-pressed="true"] {
   color: var(--ink);
-  font-weight: 600;
+  cursor: default;
 }
-.stream-meta .icon-button:disabled {
+.stream-counts button[aria-pressed="true"]:hover {
+  text-decoration: none;
+}
+.stream-meta .icon-button:disabled,
+.stream-meta .icon-button:disabled:hover {
+  background: none;
+  color: var(--muted);
   opacity: 0.7;
   cursor: default;
 }

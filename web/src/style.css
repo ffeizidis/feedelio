@@ -975,8 +975,9 @@ dialog::backdrop {
   min-width: 0;
   max-width: 100%;
 }
+/* The search prompt takes the whole row; the result counts go below it. */
 .list-title-row > .search-prompt {
-  flex: 1 1 auto;
+  flex: 1 1 100%;
   min-width: 0;
 }
 .stream-meta {

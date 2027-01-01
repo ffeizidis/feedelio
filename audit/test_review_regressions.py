@@ -39,7 +39,7 @@ def test_unread_pagination_recovers_when_last_page_disappears(lab):
     lab.seed(articles=[{"title": f"Article {i}"} for i in range(101)])
     lab.show()
     p = lab.page
-    p.get_by_role("switch", name="Unread only", exact=True).click()
+    p.locator(".stream-counts").get_by_role("button", name=re.compile(r"unread$")).click()
     expect(p.locator(".article-row")).to_have_count(100)
     p.locator(".pagination").get_by_role("button", name=re.compile("Next")).click()
     expect(p.locator(".article-row")).to_have_count(1)

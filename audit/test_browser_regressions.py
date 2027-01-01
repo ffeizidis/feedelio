@@ -1,5 +1,7 @@
 """Additional browser checks around the repaired navigation boundaries."""
 
+import re
+
 import pytest
 from playwright.sync_api import expect
 
@@ -14,7 +16,7 @@ def test_navigation_survives_an_empty_unread_list(lab):
     )
     lab.show()
     p = lab.page
-    p.get_by_role("switch", name="Unread only", exact=True).click()
+    p.locator(".stream-counts").get_by_role("button", name=re.compile(r"unread$")).click()
     p.keyboard.press("j")
     expect(p.locator(".reading-content h1")).to_have_text("First")
     p.keyboard.press("m")
@@ -29,7 +31,7 @@ def test_navigation_survives_an_empty_unread_list(lab):
     p.keyboard.press("k")
     expect(p.locator(".reading-content h1")).to_have_text("First")
     p.keyboard.press("Escape")
-    p.get_by_role("switch", name="Unread only", exact=True).click()
+    p.locator(".stream-counts").get_by_role("button", name=re.compile(r"articles?$")).click()
     expect(p.locator(".article-row")).to_have_count(2)
     p.keyboard.press("j")
     # Returning to the list and changing its filter starts at the first item.

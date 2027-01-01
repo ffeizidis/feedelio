@@ -959,7 +959,7 @@ dialog::backdrop {
   background: none;
   text-decoration: underline;
 }
-/* Count on the left; every stream control on one row to its right. */
+/* Counts on the left; the stream's icon controls pushed to the right. */
 .stream-meta {
   margin-top: var(--space-3);
   margin-bottom: var(--space-2);
@@ -974,30 +974,33 @@ dialog::backdrop {
   flex-wrap: wrap;
   row-gap: var(--space-1);
 }
-.stream-meta > span:first-child {
-  flex: 1 0 auto;
+.stream-counts {
   white-space: nowrap;
+}
+/* The counts double as the filter: the pressed one is the list shown. */
+.stream-counts button {
+  padding: 0;
+  font: inherit;
+  color: inherit;
+}
+.stream-counts button:hover {
+  background: none;
+  color: var(--ink);
+  text-decoration: underline;
+}
+.stream-counts button[aria-pressed="true"] {
+  color: var(--ink);
+  font-weight: 600;
+}
+.stream-meta .icon-button:disabled {
+  opacity: 0.7;
+  cursor: default;
 }
 .stream-controls {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   margin-left: auto;
-}
-.stream-meta .switch-control {
-  margin: 0 var(--space-2);
-  font-size: var(--text-md);
-}
-.stream-meta .switch-track {
-  width: 36px;
-  height: 20px;
-}
-.stream-meta .switch-track::after {
-  width: 16px;
-  height: 16px;
-}
-.stream-meta .switch-control[aria-checked="true"] .switch-track::after {
-  left: 18px;
 }
 .stream-meta .icon-button {
   width: var(--control-lg);
@@ -1007,36 +1010,6 @@ dialog::backdrop {
 .stream-meta .icon-button svg {
   width: 20px;
   height: 20px;
-}
-.update-now {
-  height: var(--control);
-  gap: var(--space-2);
-  padding: 0 var(--space-3);
-  font-size: var(--text-md);
-  color: var(--muted);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-pill);
-  white-space: nowrap;
-}
-.update-now:hover:not(:disabled) {
-  background: none;
-  color: var(--ink);
-  border-color: var(--ink);
-}
-.update-now:disabled {
-  opacity: 0.7;
-  cursor: default;
-}
-.sort-toggle {
-  height: var(--control);
-  gap: var(--space-2);
-  padding: 0 var(--space-2);
-  font-size: var(--text-md);
-  color: var(--muted);
-  white-space: nowrap;
-}
-.sort-toggle:hover {
-  color: var(--ink);
 }
 .feed-check {
   display: flex;

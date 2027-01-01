@@ -269,9 +269,13 @@ def test_confirmation_shortcuts_and_original_title_target(lab):
     p.keyboard.press("z")
     lab.until(lambda: lab.api("overview")["counts"]["unread"] == 51)
     p.keyboard.press("u")
-    expect(p.get_by_role("switch", name="Unread only")).to_have_attribute("aria-checked", "true")
+    expect(p.locator(".stream-counts").get_by_role("button", name=re.compile(r"unread$"))).to_have_attribute(
+        "aria-pressed", "true"
+    )
     p.keyboard.press("u")
-    expect(p.get_by_role("switch", name="Unread only")).to_have_attribute("aria-checked", "false")
+    expect(p.locator(".stream-counts").get_by_role("button", name=re.compile(r"unread$"))).to_have_attribute(
+        "aria-pressed", "false"
+    )
     before = lab.api("overview")["settings"]["list_width"]
     p.keyboard.press("[")
     lab.until(lambda: lab.api("overview")["settings"]["list_width"] == before - 20)

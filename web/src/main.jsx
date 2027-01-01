@@ -71,7 +71,6 @@ import "./style.css";
 import "@fontsource/italianno/latin-400.css";
 import {
   ResizeHandle,
-  Switch,
   Highlight,
   KeyboardGuide,
   AppearanceSettings,
@@ -747,13 +746,16 @@ function UpdateNow({ data, act, feedId, checked }) {
   return (
     <button
       type="button"
-      className="update-now"
+      className="icon-button"
       disabled={pending}
-      title={checked ? "Last checked " + ago(checked) + " ago" : undefined}
+      aria-label={pending ? "Updating…" : "Update now"}
+      title={
+        (pending ? "Updating…" : "Update now") +
+        (checked ? " · last checked " + ago(checked) + " ago" : "")
+      }
       onClick={() => act(...refreshJob(feedId))}
     >
-      <RefreshCw size={16} className={pending ? "spin" : ""} />
-      {pending ? "Updating…" : "Update now"}
+      <RefreshCw size={18} className={pending ? "spin" : ""} />
     </button>
   );
 }
@@ -1935,10 +1937,25 @@ function App() {
             <h1>{heading}</h1>
           )}
           <div className="stream-meta">
-            <span>
-              {all.toLocaleString()}{" "}
-              {searchOpen ? "results" : all === 1 ? "article" : "articles"} ·{" "}
-              {articles.data?.unread || 0} unread
+            <span className="stream-counts">
+              <button
+                type="button"
+                aria-pressed={!settings.hide_read}
+                title="Show all articles"
+                onClick={() => pref("hide_read", false)}
+              >
+                {all.toLocaleString()}{" "}
+                {searchOpen ? "results" : all === 1 ? "article" : "articles"}
+              </button>
+              {" · "}
+              <button
+                type="button"
+                aria-pressed={!!settings.hide_read}
+                title="Show only unread articles"
+                onClick={() => pref("hide_read", true)}
+              >
+                {(articles.data?.unread || 0).toLocaleString()} unread
+              </button>
             </span>
             <div className="stream-controls">
               {isPlaylist(scope.feed_id) && (
@@ -1968,20 +1985,13 @@ function App() {
                   checked={activeFeed?.checked}
                 />
               )}
-              <Switch
-                label="Unread only"
-                checked={!!settings.hide_read}
-                onChange={(v) => pref("hide_read", v)}
-              />
-              <button
-                className="sort-toggle"
+              <IconButton
+                icon={ArrowUpDown}
+                label={settings.sort === "oldest" ? "Oldest first" : "Newest first"}
                 onClick={() =>
                   pref("sort", settings.sort === "oldest" ? "newest" : "oldest")
                 }
-              >
-                <ArrowUpDown size={16} />
-                {settings.sort === "oldest" ? "Oldest first" : "Newest first"}
-              </button>
+              />
               {activeFeed && (
                 <IconButton
                   icon={Bookmark}

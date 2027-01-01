@@ -152,7 +152,7 @@ def test_unread_keyboard_can_go_back_after_opening(lab):
     )
     lab.show()
     p = lab.page
-    p.get_by_role("switch", name="Unread only", exact=True).click()
+    p.locator(".stream-counts").get_by_role("button", name=re.compile(r"unread$")).click()
     # Opening leaves articles unread; m marks them read, so they leave the list.
     p.keyboard.press("j")
     expect(p.locator(".reading-content h1")).to_have_text("First")
